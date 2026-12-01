@@ -9,13 +9,17 @@ from typing import Tuple
 
 
 def resolve_cti(init_values, transitions, widths, inv_pred,
-                cti_probe_k: int) -> Tuple[object, bool]:
-    """Resolve an IND_STEP SAT into ``(cti_reachable, composed_replay_checked)``.
+                cti_probe_k: int, functions=None, assumes=None,
+                max_rounds: int = 16) -> Tuple[object, bool]:
+    """Resolve an IND_STEP SAT by BLOCKING spurious CTI models.
 
-    ``cti_reachable`` is True (reachable, probe SAT + step replay), False
-    (unreachable up to ``cti_probe_k``), or None (unknown / not a SAT CTI).
-    The composed replay is the step co-check: ``T(s)=s'`` plus ``Inv(s)``
-    and ``¬Inv(s')`` against the reference semantics.
+    Returns ``(cti_reachable, composed_replay_checked)`` where
+    ``cti_reachable`` is True (a reachable CTI whose composed replay checks),
+    False (exhausted without a confirmed witness — conservative fallback), or
+    None (every model was unreachable or replay-rejected AND the blocked
+    ind-step query went UNSAT — the invariant is inductive).  The composed
+    replay is the step co-check ``T(s)=s'`` plus ``Inv(s)`` and ``¬Inv(s')``
+    against the reference semantics; models rejected by it are blocked too.
     """
     from isir.verification.sat_gate.smt_encode import (
         solve_smt_ind_step_model, solve_smt_reachability,
@@ -25,24 +29,37 @@ def resolve_cti(init_values, transitions, widths, inv_pred,
     )
     from isir.verification.sat_gate.lemma_hint import _cube_to_predicate
 
-    status, s_state, s_prime = solve_smt_ind_step_model(inv_pred, transitions, widths)
-    if status != "sat" or not s_state or not s_prime:
-        return None, False  # UNSAT or unknown -> no CTI to probe
-
-    cube = frozenset((n, v) for n, v in s_state.items())
-    pred = _cube_to_predicate(cube)
-    probe = solve_smt_reachability(init_values, transitions, widths, pred, cti_probe_k)
-    if probe == "unsat":
-        return False, False  # unreachable -> keep the invariant + lemma hint
-    if probe == "sat":
-        # The composed replay: the step replay T(s)=s' + Inv(s) + ¬Inv(s').
-        # Input-dependent transitions cannot be replayed without the input
-        # sequence, so the check fails closed (no hard action) rather than crash.
-        try:
-            checked = (reference_next_state(s_state, transitions, widths) == s_prime
-                       and reference_inv(s_state, inv_pred, widths)
-                       and not reference_inv(s_prime, inv_pred, widths))
-        except Exception:  # noqa: BLE001
-            checked = False
-        return True, checked
-    return None, False  # unknown
+    blocked: list = []
+    for _ in range(max_rounds):
+        status, s_state, s_prime = solve_smt_ind_step_model(
+            inv_pred, transitions, widths, blocked_cubes=blocked,
+            functions=functions, assumes=assumes)
+        if status == "unsat":
+            return None, False  # all CTI cubes blocked -> inductive
+        if status != "sat" or not s_state or not s_prime:
+            return False, False  # unknown -> conservative fallback
+        cube = {n: v for n, v in s_state.items()}
+        pred = _cube_to_predicate(frozenset(cube.items()))
+        probe = solve_smt_reachability(init_values, transitions, widths, pred,
+                                       cti_probe_k, functions=functions,
+                                       assumes=assumes)
+        if probe == "sat":
+            # The composed replay: the step replay T(s)=s' + Inv(s) + ¬Inv(s').
+            # Input-dependent transitions cannot be replayed without the input
+            # sequence, so the check fails closed (no hard action) rather than
+            # crash.
+            try:
+                checked = (reference_next_state(s_state, transitions, widths) == s_prime
+                           and reference_inv(s_state, inv_pred, widths)
+                           and not reference_inv(s_prime, inv_pred, widths))
+            except Exception:  # noqa: BLE001
+                checked = False
+            if checked:
+                return True, True
+            blocked.append(cube)  # spurious model -> block and re-solve
+            continue
+        if probe == "unsat":
+            blocked.append(cube)  # unreachable cube -> block and re-solve
+            continue
+        return False, False  # unknown probe -> conservative fallback
+    return False, False

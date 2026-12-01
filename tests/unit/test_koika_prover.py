@@ -579,3 +579,23 @@ def test_prompt_contains_context_hygiene_rules():
     assert "s0" in prompt
     assert "never terms" in prompt
     assert "tactic1" in prompt
+
+
+def test_inject_proven_transition_theorems_hints_qed_only():
+    """P2.2: Qed'd transition theorems become `Hint Resolve` for the fast
+    skeleton; Admitted placeholders are never hinted."""
+    import tempfile, os
+    from pathlib import Path
+    from isir.verification.proof.koika.prover import KoikaProver
+    content = '''Theorem inc_trans_proved : forall s inputs s', step s inputs s' -> (le (read x) 5).\nProof. auto. Qed.\nTheorem other_placeholder_proved : forall s inputs s', step s inputs s' -> P.\nAdmitted. (* placeholder *)\nTheorem target_proved : forall s, reachable s -> P.\nAdmitted. (* placeholder *)\n'''
+    with tempfile.NamedTemporaryFile("w", suffix=".v", delete=False) as f:
+        f.write(content)
+        path = Path(f.name)
+    try:
+        prover = KoikaProver(config={"provers": {"koika": {}}})
+        prover._inject_proven_transition_theorems(path, "target_proved")
+        out = path.read_text()
+        assert "Hint Resolve inc_trans_proved : core." in out
+        assert "Hint Resolve other_placeholder_proved" not in out
+    finally:
+        os.unlink(path)

@@ -108,6 +108,8 @@ properties:
               - { type: string }
               - { type: object }
             initial: { type: [ string, integer, boolean ] }
+            depth: { type: integer, minimum: 1 }
+            size: { type: integer, minimum: 1 }
             attributes:
               type: array
               items: { enum: [ stable, volatile, shadow ] }
@@ -223,6 +225,24 @@ properties:
                   name: { type: string }
                   type: { type: string }
             return: { type: string }
+            output: { type: string }
+            arity: { type: integer }
+            inputs:
+              type: array
+              items:
+                type: object
+                required: [ name, type ]
+                properties:
+                  name: { type: string }
+                  type: { type: string }
+            effect: { type: string, enum: [ pure, stateful ] }
+            contract:
+              type: object
+              properties:
+                pre: { type: [ string, array ] }
+                post: { type: [ string, array ] }
+                frame: { type: array }
+                axioms: { type: array }
             body: { type: [ string, array ] }
             recursive: { type: boolean }
             measure: { type: [ string, array ] }

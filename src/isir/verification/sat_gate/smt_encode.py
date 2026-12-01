@@ -7,13 +7,32 @@
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+from isir.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+def _dump_failed_model_query(body: str) -> Optional[str]:
+    """Persist a failed CTI model query for offline diagnosis."""
+    try:
+        from isir.utils.config_loader import get_project_root
+        out_dir = get_project_root() / "build" / "debug_smt"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dest = out_dir / f"cti_model_{int(time.time())}.smt2"
+        dest.write_text(body)
+        return str(dest)
+    except Exception:
+        return None
 from isir.utils.expr import parse_sexpr
 
 
 def _term_width(term, widths: Dict[str, int],
-                memories: Optional[Dict[str, "tuple[int, int]"]] = None) -> int:
+                memories: Optional[Dict[str, "tuple[int, int]"]] = None,
+                functions: Optional[Dict[str, "tuple[list, int]"]] = None) -> int:
     """Return the bit width of a term S-expression."""
     if isinstance(term, str):
         term = parse_sexpr(term)
@@ -21,6 +40,12 @@ def _term_width(term, widths: Dict[str, int],
             # a bare signal atom
             if term in widths:
                 return widths[term]
+            if term.startswith("__primed_"):
+                # two-state transition operands mark the primed state's
+                # reads; resolve their width from the underlying name.
+                base = term[len("__primed_"):]
+                if base in widths:
+                    return widths[base]
             if memories and term in memories:
                 return memories[term][0]
             return 1
@@ -36,21 +61,25 @@ def _term_width(term, widths: Dict[str, int],
             # structure: ['slice', term, hi, lo]
             return int(term[2]) - int(term[3]) + 1
         if op == "concat":
-            return _term_width(term[1], widths, memories) + _term_width(term[2], widths, memories)
+            return _term_width(term[1], widths, memories, functions=functions) + _term_width(term[2], widths, memories, functions=functions)
+        if op == "const":
+            return max(1, int(term[1]).bit_length())
         if op == "ite":
-            return max(_term_width(term[2], widths, memories),
-                       _term_width(term[3], widths, memories))
+            return max(_term_width(term[2], widths, memories, functions=functions),
+                       _term_width(term[3], widths, memories, functions=functions))
         if op == "clamp":
             # structure: ['clamp', mode, a, b]
-            return min(_term_width(term[2], widths, memories),
-                       _term_width(term[3], widths, memories))
+            return min(_term_width(term[2], widths, memories, functions=functions),
+                       _term_width(term[3], widths, memories, functions=functions))
         if op == "mul_full":
-            return _term_width(term[1], widths, memories) + _term_width(term[2], widths, memories)
+            return _term_width(term[1], widths, memories, functions=functions) + _term_width(term[2], widths, memories, functions=functions)
         if op in ("add", "sub", "and", "or", "xor", "mul", "div", "mod", "rem"):
-            return max(_term_width(term[1], widths, memories),
-                       _term_width(term[2], widths, memories))
-        if op in ("not", "shl", "shr", "rshift", "lshift"):
-            return _term_width(term[1], widths, memories)
+            return max(_term_width(term[1], widths, memories, functions=functions),
+                       _term_width(term[2], widths, memories, functions=functions))
+        if op in ("not", "shl", "shr", "ashr", "rshift", "lshift"):
+            return _term_width(term[1], widths, memories, functions=functions)
+        if functions and op in functions:
+            return functions[op][1]
     return 1
 
 
@@ -71,7 +100,8 @@ def _is_memory_term(term, memories) -> bool:
 
 def _term(term, widths: Dict[str, int], env: Dict[str, str],
           width: Optional[int] = None,
-          memories: Optional[Dict[str, "tuple[int, int]"]] = None) -> str:
+          memories: Optional[Dict[str, "tuple[int, int]"]] = None,
+          functions: Optional[Dict[str, "tuple[list, int]"]] = None) -> str:
     """S-expression term -> SMT-LIB QF_ABV expression string."""
     if isinstance(term, str):
         term = parse_sexpr(term)
@@ -82,6 +112,8 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         w = width or max(1, term.bit_length())
         return f"(_ bv{term} {w})"
     if isinstance(term, str):
+        if term in env:
+            return env[term]
         if term in widths:
             return env[term]
         if memories and term in memories:
@@ -95,37 +127,48 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         return env[args[0]]
     if op == "mem_read":
         mem = args[0]
-        idx = _term(args[1], widths, env, memories=memories)
+        _elem_w, addr_w = memories[mem]
+        idx = _term(args[1], widths, env, memories=memories, functions=functions)
+        idx = _coerce(idx, _term_width(args[1], widths, memories, functions=functions), addr_w)
         return f"(select {env[mem]} {idx})"
     if op == "mem_write":
         mem = args[0]
-        idx = _term(args[1], widths, env, memories=memories)
-        val = _term(args[2], widths, env, memories=memories)
+        elem_w, addr_w = memories[mem]
+        idx = _term(args[1], widths, env, memories=memories, functions=functions)
+        idx = _coerce(idx, _term_width(args[1], widths, memories, functions=functions), addr_w)
+        val = _term(args[2], widths, env, width=elem_w,
+                    memories=memories, functions=functions)
+        if not isinstance(args[2], int):
+            # Integer literals are already sized at `elem_w` by the `width=`
+            # parameter above; composite values must wrap to the element width.
+            val = _coerce(val, _term_width(args[2], widths, memories, functions=functions), elem_w)
         return f"(store {env[mem]} {idx} {val})"
     if op == "slice":
-        a = _term(args[0], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
         hi, lo = int(args[1]), int(args[2])
         return f"((_ extract {hi} {lo}) {a})"
     if op == "concat":
-        a = _term(args[0], widths, env, memories=memories)
-        b = _term(args[1], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
         return f"(concat {a} {b})"
-    if op in ("shl", "shr", "rshift", "lshift"):
-        a = _term(args[0], widths, env, memories=memories)
-        aw = _term_width(args[0], widths, memories)
-        n = _term(args[1], widths, env, memories=memories)
-        nw = _term_width(args[1], widths, memories)
+    if op in ("shl", "shr", "ashr", "rshift", "lshift"):
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        aw = _term_width(args[0], widths, memories, functions=functions)
+        n = _term(args[1], widths, env, memories=memories, functions=functions)
+        nw = _term_width(args[1], widths, memories, functions=functions)
         if nw < aw:
             n = f"((_ zero_extend {aw - nw}) {n})"
-        f = "bvshl" if op in ("shl", "lshift") else "bvlshr"
+        f = {"shl": "bvshl", "lshift": "bvshl",
+             "shr": "bvlshr", "rshift": "bvlshr",
+             "ashr": "bvashr"}[op]
         return f"({f} {a} {n})"
     if op == "clamp":
         # min/max clamp: result width is the NARROWER operand (the clamp bound).
         mode, a, b = args[0], args[1], args[2]
-        wa, wb = _term_width(a, widths, memories), _term_width(b, widths, memories)
+        wa, wb = _term_width(a, widths, memories, functions=functions), _term_width(b, widths, memories, functions=functions)
         w = min(wa, wb)
-        at = _term(a, widths, env, memories=memories)
-        bt = _term(b, widths, env, memories=memories)
+        at = _term(a, widths, env, memories=memories, functions=functions)
+        bt = _term(b, widths, env, memories=memories, functions=functions)
         if wa > w:
             at = f"((_ extract {w - 1} 0) {at})"
         elif wa < w:
@@ -136,17 +179,30 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
             bt = f"((_ zero_extend {w - wb}) {bt})"
         f = "bvule" if mode == "min" else "bvuge"
         return f"(ite ({f} {at} {bt}) {at} {bt})"
+
+    # Uninterpreted function call (declared blackbox): UF over bit-vectors.
+    if functions and op in functions:
+        param_ws, _ret_w = functions[op]
+        rendered = []
+        for a, pw in zip(args, param_ws):
+            ra = _term(a, widths, env, memories=memories, functions=functions)
+            aw = _term_width(a, widths, memories, functions=functions)
+            ra = _coerce(ra, aw, pw)
+            rendered.append(ra)
+        return f"(f_{op} {' '.join(rendered)})"
+
     if op == "mul_full":
         # full-width multiply: zero-extend both operands to wa+wb bits.
-        wa, wb = _term_width(args[0], widths, memories), _term_width(args[1], widths, memories)
-        a = _term(args[0], widths, env, memories=memories)
-        b = _term(args[1], widths, env, memories=memories)
+        wa, wb = _term_width(args[0], widths, memories, functions=functions), _term_width(args[1], widths, memories, functions=functions)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
         return f"(bvmul ((_ zero_extend {wb}) {a}) ((_ zero_extend {wa}) {b}))"
     if op in ("mul", "div", "mod", "rem"):
-        wa, wb = _term_width(args[0], widths, memories), _term_width(args[1], widths, memories)
+        wa, wb = (_term_width(args[0], widths, memories, functions=functions),
+                  _term_width(args[1], widths, memories, functions=functions))
         w = max(wa, wb)
-        a = _term(args[0], widths, env, memories=memories)
-        b = _term(args[1], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
         if wa < w:
             a = f"((_ zero_extend {w - wa}) {a})"
         if wb < w:
@@ -157,18 +213,19 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         # Masking: `and`/`or` with a narrower constant operand truncates the
         # wider operand to the constant's width (e.g. `(and x 255)` -> 8-bit).
         if op in ("and", "or") and isinstance(args[1], int):
-            wc = _term_width(args[1], widths, memories)
-            ww = _term_width(args[0], widths, memories)
+            wc = _term_width(args[1], widths, memories, functions=functions)
+            ww = _term_width(args[0], widths, memories, functions=functions)
             if wc < ww:
-                a = _term(args[0], widths, env, memories=memories)
-                b = _term(args[1], widths, env, memories=memories)
+                a = _term(args[0], widths, env, memories=memories, functions=functions)
+                b = _term(args[1], widths, env, memories=memories, functions=functions)
                 a = f"((_ extract {wc - 1} 0) {a})"
                 f = "bvand" if op == "and" else "bvor"
                 return f"({f} {a} {b})"
-        wa, wb = _term_width(args[0], widths, memories), _term_width(args[1], widths, memories)
+        wa, wb = (_term_width(args[0], widths, memories, functions=functions),
+                  _term_width(args[1], widths, memories, functions=functions))
         w = max(wa, wb)
-        a = _term(args[0], widths, env, memories=memories)
-        b = _term(args[1], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
         if wa < w:
             a = f"((_ zero_extend {w - wa}) {a})"
         if wb < w:
@@ -176,29 +233,34 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         f = {"add": "bvadd", "sub": "bvsub", "and": "bvand", "or": "bvor", "xor": "bvxor"}[op]
         return f"({f} {a} {b})"
     if op == "not":
-        a = _term(args[0], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
         return f"(bvnot {a})"
+    if op == "const":
+        v = int(args[0])
+        w = width if width is not None else max(1, v.bit_length())
+        return f"(_ bv{v} {w})"
     if op == "ite":
-        s = _pred(args[0], widths, env, memories=memories)
+        s = _pred(args[0], widths, env, memories=memories, functions=functions)
         if _is_memory_term(args[1], memories) or _is_memory_term(args[2], memories):
-            a = _term(args[1], widths, env, memories=memories)
-            b = _term(args[2], widths, env, memories=memories)
+            a = _term(args[1], widths, env, memories=memories, functions=functions)
+            b = _term(args[2], widths, env, memories=memories, functions=functions)
             return f"(ite {s} {a} {b})"
-        wa, wb = _term_width(args[1], widths, memories), _term_width(args[2], widths, memories)
+        wa, wb = _term_width(args[1], widths, memories, functions=functions), _term_width(args[2], widths, memories, functions=functions)
         w = max(wa, wb)
-        a = _term(args[1], widths, env, memories=memories)
-        b = _term(args[2], widths, env, memories=memories)
+        a = _term(args[1], widths, env, memories=memories, functions=functions)
+        b = _term(args[2], widths, env, memories=memories, functions=functions)
         if wa < w:
             a = f"((_ zero_extend {w - wa}) {a})"
         if wb < w:
             b = f"((_ zero_extend {w - wb}) {b})"
         return f"(ite {s} {a} {b})"
-    if op in ("eq", "neq", "le", "ge", "lt", "gt"):
+    if op in ("eq", "neq", "le", "ge", "lt", "gt", "gte", "lte"):
         # comparisons in term position: a 1-bit boolean result.
-        wa, wb = _term_width(args[0], widths, memories), _term_width(args[1], widths, memories)
+        wa, wb = (_term_width(args[0], widths, memories, functions=functions),
+                  _term_width(args[1], widths, memories, functions=functions))
         w = max(wa, wb)
-        a = _term(args[0], widths, env, memories=memories)
-        b = _term(args[1], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
         if wa < w:
             a = f"((_ zero_extend {w - wa}) {a})"
         if wb < w:
@@ -213,7 +275,8 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
 
 
 def _pred(pred, widths: Dict[str, int], env: Dict[str, str],
-          memories: Optional[Dict[str, "tuple[int, int]"]] = None) -> str:
+          memories: Optional[Dict[str, "tuple[int, int]"]] = None,
+          functions: Optional[Dict[str, "tuple[list, int]"]] = None) -> str:
     """S-expression predicate -> SMT-LIB Bool expression string."""
     if isinstance(pred, str):
         pred = parse_sexpr(pred)
@@ -231,23 +294,24 @@ def _pred(pred, widths: Dict[str, int], env: Dict[str, str],
         # a signal as a predicate: 1-bit equality to #b1.
         return f"(= {env[args[0]]} #b1)"
     if op in ("and", "or"):
-        a = _pred(args[0], widths, env, memories=memories)
-        b = _pred(args[1], widths, env, memories=memories)
+        a = _pred(args[0], widths, env, memories=memories, functions=functions)
+        b = _pred(args[1], widths, env, memories=memories, functions=functions)
         return f"({op} {a} {b})"
     if op == "not":
-        a = _pred(args[0], widths, env, memories=memories)
+        a = _pred(args[0], widths, env, memories=memories, functions=functions)
         return f"(not {a})"
     if op == "implies":
-        a = _pred(args[0], widths, env, memories=memories)
-        b = _pred(args[1], widths, env, memories=memories)
+        a = _pred(args[0], widths, env, memories=memories, functions=functions)
+        b = _pred(args[1], widths, env, memories=memories, functions=functions)
         return f"(=> {a} {b})"
-    if op in ("eq", "neq", "le", "ge", "lt", "gt"):
+    if op in ("eq", "neq", "le", "ge", "lt", "gt", "gte", "lte"):
         # comparison: coerce both operands to the max width (a wider constant,
         # e.g. `(lt count 16)` with a 4-bit count, widens the operand).
-        wa, wb = _term_width(args[0], widths, memories), _term_width(args[1], widths, memories)
+        wa, wb = (_term_width(args[0], widths, memories, functions=functions),
+                  _term_width(args[1], widths, memories, functions=functions))
         w = max(wa, wb)
-        a = _term(args[0], widths, env, memories=memories)
-        b = _term(args[1], widths, env, memories=memories)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
         if wa < w:
             a = f"((_ zero_extend {w - wa}) {a})"
         if wb < w:
@@ -256,13 +320,30 @@ def _pred(pred, widths: Dict[str, int], env: Dict[str, str],
             return f"(= {a} {b})"
         if op == "neq":
             return f"(not (= {a} {b}))"
-        f = {"le": "bvule", "ge": "bvuge", "lt": "bvult", "gt": "bvugt"}[op]
+        f = {"le": "bvule", "lte": "bvule", "ge": "bvuge", "gte": "bvuge",
+             "lt": "bvult", "gt": "bvugt"}[op]
         return f"({f} {a} {b})"
+    if op == "mem_read" and len(args) == 2:
+        # A bare memory read in predicate position: the selected element is a
+        # 1-bit value (flag memories); anything wider is not a proposition.
+        mem = args[0]
+        if mem not in memories:
+            raise ValueError(f"unknown memory {mem}")
+        elem_w, addr_w = memories[mem]
+        if elem_w != 1:
+            raise ValueError(
+                f"mem_read predicate requires 1-bit elements, got {elem_w}")
+        idx = _term(args[1], widths, env, memories=memories, functions=functions)
+        idx = _coerce(idx, _term_width(args[1], widths, memories, functions=functions), addr_w)
+        return f"(= (select {env[mem]} {idx}) #b1)"
+    if op == "const":
+        return "true" if int(args[0]) else "false"
     raise ValueError(f"unsupported predicate op {op}")
 
 
 def _declare(env: Dict[str, str], widths: Dict[str, int],
-             memories: Optional[Dict[str, "tuple[int, int]"]] = None) -> List[str]:
+             memories: Optional[Dict[str, "tuple[int, int]"]] = None,
+             functions: Optional[Dict[str, "tuple[list, int]"]] = None) -> List[str]:
     lines = []
     for name, w in widths.items():
         v = name.replace("'", "_p")
@@ -272,63 +353,81 @@ def _declare(env: Dict[str, str], widths: Dict[str, int],
         v = name.replace("'", "_p")
         env[name] = v
         lines.append(f"(declare-const {v} (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
+    for name, (param_ws, ret_w) in (functions or {}).items():
+        sig = " ".join(f"(_ BitVec {w})" for w in param_ws)
+        lines.append(f"(declare-fun f_{name} ({sig}) (_ BitVec {ret_w}))")
     return lines
 
 
 def solve_smt_ind_step_with_memory(inv_pred, transitions: Dict[str, str],
                                    mem_transitions: Dict[str, str],
-                                   widths, memories) -> str:
+                                   widths, memories,
+                                   functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+                                   assumes=None) -> str:
     """IND_STEP for a memory-bearing design (QF_ABV): Inv ∧ T ∧ ¬Inv'."""
     env: Dict[str, str] = {}
-    decls = _declare(env, widths, memories)
-    asserts = [f"(assert {_pred(inv_pred, widths, env, memories)})"]
+    decls = _declare(env, widths, memories, functions=functions)
+    asserts = [f"(assert {_pred(inv_pred, widths, env, memories, functions=functions)})"]
     primed: Dict[str, str] = dict(env)  # inputs map to themselves
     for name, nxt in transitions.items():
         w = widths[name]
         p = name.replace("'", "_p") + "n"
         primed[name] = p
         decls.append(f"(declare-const {p} (_ BitVec {w}))")
-        asserts.append(f"(assert (= {p} {_term(nxt, widths, env, memories=memories)}))")
+        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, memories=memories, functions=functions)}))")
     for mem, nxt in mem_transitions.items():
         elem_w, addr_w = memories[mem]
         p = mem.replace("'", "_p") + "n"
         primed[mem] = p
         decls.append(f"(declare-const {p} (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
-        asserts.append(f"(assert (= {p} {_term(nxt, widths, env, memories=memories)}))")
-    inv2 = _pred(inv_pred, widths, primed, memories)
+        asserts.append(f"(assert (= {p} {_term(nxt, widths, env, memories=memories, functions=functions)}))")
+    asserts += _render_assumes(assumes, widths, env, memories=memories, functions=functions)
+    asserts += _render_assumes(assumes, widths, primed, memories=memories, functions=functions)
+    inv2 = _pred(inv_pred, widths, primed, memories, functions=functions)
     asserts.append(f"(assert (not {inv2}))")
-    return _run_smt(decls + asserts)
+    return _run_smt(decls + asserts,
+                    logic=("QF_AUFBV" if functions else "QF_ABV"),
+                    timeout=300)
 
 
-def solve_smt_base_entail(init_values: Dict[str, int], inv_pred, widths) -> str:
+def solve_smt_base_entail(init_values: Dict[str, int], inv_pred, widths,
+                          functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+                          assumes=None) -> str:
     env: Dict[str, str] = {}
-    decls = _declare(env, widths)
+    decls = _declare(env, widths, functions=functions)
     asserts = []
     for name, val in init_values.items():
         w = widths[name]
         asserts.append(f"(assert (= {env[name]} (_ bv{val} {w})))")
-    asserts.append(f"(assert (not {_pred(inv_pred, widths, env)}))")
-    return _run_smt(decls + asserts)
+    asserts += _render_assumes(assumes, widths, env)
+    asserts.append(f"(assert (not {_pred(inv_pred, widths, env, functions=functions)}))")
+    return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))
 
 
-def solve_smt_ind_step(inv_pred, transitions: Dict[str, str], widths) -> str:
+def solve_smt_ind_step(inv_pred, transitions: Dict[str, str], widths,
+                       functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+                       assumes=None) -> str:
     env: Dict[str, str] = {}
-    decls = _declare(env, widths)
-    asserts = [f"(assert {_pred(inv_pred, widths, env)})"]
+    decls = _declare(env, widths, functions=functions)
+    asserts = [f"(assert {_pred(inv_pred, widths, env, functions=functions)})"]
     primed: Dict[str, str] = dict(env)  # inputs map to themselves
     for name, nxt in transitions.items():
         w = widths[name]
         p = name.replace("'", "_p") + "n"
         primed[name] = p
         decls.append(f"(declare-const {p} (_ BitVec {w}))")
-        asserts.append(f"(assert (= {p} {_term(nxt, widths, env)}))")
-    inv2 = _pred(inv_pred, widths, primed)
+        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
+    asserts += _render_assumes(assumes, widths, env, functions=functions)
+    asserts += _render_assumes(assumes, widths, primed, functions=functions)
+    inv2 = _pred(inv_pred, widths, primed, functions=functions)
     asserts.append(f"(assert (not {inv2}))")
-    return _run_smt(decls + asserts)
+    return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))
 
 
 def solve_smt_ind_step_model(inv_pred, transitions: Dict[str, str], widths,
-                             blocked_cubes=None):
+                             blocked_cubes=None,
+                             functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+                             assumes=None):
     """IND_STEP with the (s, s') models.
 
     Returns ``(status, s_state, s_prime_state)``; when SAT, both states are
@@ -337,25 +436,28 @@ def solve_smt_ind_step_model(inv_pred, transitions: Dict[str, str], widths,
     conjunctions are asserted false (model blocking for multi-CTI seeding).
     """
     env: Dict[str, str] = {}
-    decls = _declare(env, widths)
-    asserts = [f"(assert {_pred(inv_pred, widths, env)})"]
+    decls = _declare(env, widths, functions=functions)
+    asserts = [f"(assert {_pred(inv_pred, widths, env, functions=functions)})"]
     primed: Dict[str, str] = dict(env)
     for name, nxt in transitions.items():
         w = widths[name]
         p = name.replace("'", "_p") + "n"
         primed[name] = p
         decls.append(f"(declare-const {p} (_ BitVec {w}))")
-        asserts.append(f"(assert (= {p} {_term(nxt, widths, env)}))")
-    asserts.append(f"(assert (not {_pred(inv_pred, widths, primed)}))")
+        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
+    asserts += _render_assumes(assumes, widths, env, functions=functions)
+    asserts += _render_assumes(assumes, widths, primed, functions=functions)
+    asserts.append(f"(assert (not {_pred(inv_pred, widths, primed, functions=functions)}))")
     for cube in (blocked_cubes or []):
-        parts = [f"(eq (read {n}) {v})" for n, v in sorted(cube.items())]
+        parts = [_pred(["eq", ["read", n], v], widths, env, functions=functions)
+                 for n, v in sorted(cube.items())]
         conj = parts[0]
         for p in parts[1:]:
             conj = f"(and {conj} {p})"
         asserts.append(f"(assert (not {conj}))")
 
     names = " ".join(f"{env[n]} {primed[n]}" for n in widths)
-    body = ("(set-logic QF_ABV)\n" + "\n".join(decls + asserts) +
+    body = (f"(set-logic {'QF_AUFBV' if functions else 'QF_ABV'})\n" + "\n".join(decls + asserts) +
             "\n(check-sat)\n(get-value (" + names + "))\n")
     with tempfile.NamedTemporaryFile("w", suffix=".smt2", delete=False) as f:
         f.write(body)
@@ -371,31 +473,37 @@ def solve_smt_ind_step_model(inv_pred, transitions: Dict[str, str], widths,
         s_state: Dict[str, int] = {}
         s_prime: Dict[str, int] = {}
         for name, w in widths.items():
-            m = re.search(r"\(\(?" + re.escape(env[name]) + r"\s+#x([0-9a-f]+)\)", out)
+            m = re.search(r"\(\(?" + re.escape(env[name]) + r"\s+#([bx])([0-9a-fA-F]+)\)", out)
             if m:
-                s_state[name] = int(m.group(1), 16)
-            m = re.search(r"\(\(?" + re.escape(primed[name]) + r"\s+#x([0-9a-f]+)\)", out)
+                s_state[name] = int(m.group(2), {"b": 2, "x": 16}[m.group(1)])
+            m = re.search(r"\(\(?" + re.escape(primed[name]) + r"\s+#([bx])([0-9a-fA-F]+)\)", out)
             if m:
-                s_prime[name] = int(m.group(1), 16)
+                s_prime[name] = int(m.group(2), {"b": 2, "x": 16}[m.group(1)])
         return ("sat", s_state, s_prime)
+    dump = _dump_failed_model_query(body)
+    logger.warning("SMT CTI model query failed (no sat/unsat verdict): %s%s",
+                   out[:400], f" — query saved to {dump}" if dump else "")
     return ("unknown", None, None)
 
 
 def solve_smt_reachability(init_values: Dict[str, int], transitions: Dict[str, str],
-                           widths, target_pred, depth: int) -> str:
+                           widths, target_pred, depth: int,
+                           functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+                           assumes=None) -> str:
     """Bounded reachability: Init ∧ (∃ j ≤ depth: target(s_j)).
 
     SAT means ``target_pred`` is reachable within ``depth`` steps; UNSAT means it
     is unreachable up to that bound (bounded, not unbounded, unreachability).
     """
     env: Dict[str, str] = {}
-    decls = _declare(env, widths)
+    decls = _declare(env, widths, functions=functions)
     asserts = []
     for name, val in init_values.items():
         w = widths[name]
         asserts.append(f"(assert (= {env[name]} (_ bv{val} {w})))")
 
-    target_at_steps = [f"{_pred(target_pred, widths, env)}"]  # step 0
+    asserts += _render_assumes(assumes, widths, env, functions=functions)
+    target_at_steps = [f"{_pred(target_pred, widths, env, functions=functions)}"]  # step 0
     cur: Dict[str, str] = dict(env)
     for step in range(depth):
         nxt: Dict[str, str] = {}
@@ -404,28 +512,30 @@ def solve_smt_reachability(init_values: Dict[str, int], transitions: Dict[str, s
             nxt[name] = var
             decls.append(f"(declare-const {var} (_ BitVec {widths[name]}))")
         for name, nxt_expr in transitions.items():
-            asserts.append(f"(assert (= {nxt[name]} {_term(nxt_expr, widths, cur)}))")
+            asserts.append(f"(assert (= {nxt[name]} {_term_at_width(nxt_expr, widths[name], widths, cur, functions=functions)}))")
+        asserts += _render_assumes(assumes, widths, cur, functions=functions)
         cur = nxt
-        target_at_steps.append(f"{_pred(target_pred, widths, cur)}")
+        target_at_steps.append(f"{_pred(target_pred, widths, cur, functions=functions)}")
 
     # the target is reachable at some step j <= depth.
     asserts.append(f"(assert (or {' '.join(target_at_steps)}))")
-    return _run_smt(decls + asserts)
+    return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))
 
 
 def solve_smt_bad_cube_step(local_blocks, transitions: Dict[str, str],
-                            widths, cube_pred: str) -> str:
+                            widths, cube_pred: str,
+                            functions: Optional[Dict[str, "tuple[list, int]"]] = None) -> str:
     """BAD_CUBE_STEP(F, b) = F(s) ∧ ¬b(s) ∧ T(s, s') ∧ b(s').
 
     UNSAT means ``¬b`` is inductive relative to the local blocking clauses F.
     ``local_blocks`` are S-expression predicates over the current state.
     """
     env: Dict[str, str] = {}
-    decls = _declare(env, widths)
+    decls = _declare(env, widths, functions=functions)
     asserts = []
     for block in local_blocks:
-        asserts.append(f"(assert {_pred(block, widths, env)})")
-    asserts.append(f"(assert (not {_pred(cube_pred, widths, env)}))")
+        asserts.append(f"(assert {_pred(block, widths, env, functions=functions)})")
+    asserts.append(f"(assert (not {_pred(cube_pred, widths, env, functions=functions)}))")
 
     primed: Dict[str, str] = dict(env)
     for name, nxt in transitions.items():
@@ -433,25 +543,26 @@ def solve_smt_bad_cube_step(local_blocks, transitions: Dict[str, str],
         p = name.replace("'", "_p") + "n"
         primed[name] = p
         decls.append(f"(declare-const {p} (_ BitVec {w}))")
-        asserts.append(f"(assert (= {p} {_term(nxt, widths, env)}))")
+        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
 
-    asserts.append(f"(assert {_pred(cube_pred, widths, primed)})")
-    return _run_smt(decls + asserts)
+    asserts.append(f"(assert {_pred(cube_pred, widths, primed, functions=functions)})")
+    return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))
 
 
 def solve_smt_bad_cube_step_model(local_blocks, transitions: Dict[str, str],
-                                  widths, cube_pred: str):
+                                  widths, cube_pred: str,
+                                  functions: Optional[Dict[str, "tuple[list, int]"]] = None):
     """BAD_CUBE_STEP with the predecessor-state model.
 
     Returns ``(status, state)``: when SAT, ``state`` is a ``{name: int}`` mapping
     of the predecessor state ``s`` from the model; otherwise ``state`` is None.
     """
     env: Dict[str, str] = {}
-    decls = _declare(env, widths)
+    decls = _declare(env, widths, functions=functions)
     asserts = []
     for block in local_blocks:
-        asserts.append(f"(assert {_pred(block, widths, env)})")
-    asserts.append(f"(assert (not {_pred(cube_pred, widths, env)}))")
+        asserts.append(f"(assert {_pred(block, widths, env, functions=functions)})")
+    asserts.append(f"(assert (not {_pred(cube_pred, widths, env, functions=functions)}))")
 
     primed: Dict[str, str] = dict(env)
     for name, nxt in transitions.items():
@@ -459,12 +570,12 @@ def solve_smt_bad_cube_step_model(local_blocks, transitions: Dict[str, str],
         p = name.replace("'", "_p") + "n"
         primed[name] = p
         decls.append(f"(declare-const {p} (_ BitVec {w}))")
-        asserts.append(f"(assert (= {p} {_term(nxt, widths, env)}))")
+        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
 
-    asserts.append(f"(assert {_pred(cube_pred, widths, primed)})")
+    asserts.append(f"(assert {_pred(cube_pred, widths, primed, functions=functions)})")
 
     names = " ".join(f"{env[n]}" for n in widths)
-    body = ("(set-logic QF_ABV)\n" + "\n".join(decls + asserts) +
+    body = (f"(set-logic {'QF_AUFBV' if functions else 'QF_ABV'})\n" + "\n".join(decls + asserts) +
             "\n(check-sat)\n(get-value (" + names + "))\n")
     with tempfile.NamedTemporaryFile("w", suffix=".smt2", delete=False) as f:
         f.write(body)
@@ -486,18 +597,380 @@ def solve_smt_bad_cube_step_model(local_blocks, transitions: Dict[str, str],
     return ("unknown", None)
 
 
-def _run_smt(decls_and_asserts: List[str]) -> str:
-    body = "(set-logic QF_ABV)\n" + "\n".join(decls_and_asserts) + "\n(check-sat)\n"
+# Canonical operator surface of the SMT encoder: every op the term/predicate
+# lowering dispatches on.  mc_smt's classifier admits exactly this set (plus
+# memories), and the drift-guard test asserts each op still renders.
+SMT_SUPPORTED_OPS = frozenset({
+    "read", "mem_read", "mem_write", "const", "add", "sub", "ite",
+    "and", "or", "xor", "not", "implies",
+    "eq", "neq", "le", "lte", "ge", "gte", "lt", "gt",
+    "slice", "concat", "mul", "mul_full", "div", "mod", "rem",
+    "shl", "shr", "ashr", "lshift", "rshift", "clamp", "min", "max",
+})
+
+
+def _coerce(rendered: str, tw: int, w: int) -> str:
+    """Wrap/extend `rendered` (of natural width `tw`) to exactly `w` bits."""
+    if tw > w:
+        return f"((_ extract {w - 1} 0) {rendered})"
+    if tw < w:
+        return f"((_ zero_extend {w - tw}) {rendered})"
+    return rendered
+
+
+def _render_assumes(assumes, widths, env, memories=None, functions=None) -> List[str]:
+    """Render the spec's assume-directive S-expressions at the given env."""
+    out = []
+    for a in (assumes or []):
+        parsed = parse_sexpr(a) if isinstance(a, str) else a
+        out.append(f"(assert {_pred(parsed, widths, env, memories=memories, functions=functions)})")
+    return out
+
+
+def _term_at_width(expr, w, widths, env, memories=None, functions=None) -> str:
+    """Render `expr` and coerce the result to exactly `w` bits.
+
+    Register next-states must wrap to the register width (the nat model's
+    `mod 2^w` semantics); without this, a widened sub-expression (e.g. a UF
+    returning 20 bits into a 16-bit register) produces an ill-sorted equality.
+    """
+    rendered = _term(expr, widths, env, memories=memories, functions=functions)
+    tw = _term_width(expr, widths, memories, functions=functions)
+    return _coerce(rendered, tw, w)
+
+
+def _rewrite_transition_operand(expr, primed_env):
+    """Two-state operand rewrite: `(read X)` -> the primed state's var,
+    `(prev X)` -> the current state's var (a bare name resolving in env)."""
+    if isinstance(expr, list):
+        if len(expr) == 2 and expr[0] == "read" and expr[1] in primed_env:
+            return f"__primed_{expr[1]}"
+        if len(expr) == 2 and expr[0] == "prev":
+            return expr[1]
+        return [_rewrite_transition_operand(e, primed_env) for e in expr]
+    return expr
+
+
+def _transition_asserts(operand, cond_pred, init_values, transitions,
+                        mem_transitions, widths, memories, functions, assumes,
+                        blocked_cubes, base: bool):
+    """Declarations + asserts for the transition-kind queries.
+
+    BASE asserts init(s); STEP asserts cond(s).  Both assert T(s, s') and
+    ``not operand[read->s', prev->s]``.
+    """
+    env = {n: n for n in widths}
+    primed = {n: n + "n" for n in widths}
+    decls = []
+    for n, w in widths.items():
+        decls.append(f"(declare-const {n} (_ BitVec {w}))")
+        decls.append(f"(declare-const {n}n (_ BitVec {w}))")
+    if memories:
+        for mem, (elem_w, addr_w) in memories.items():
+            decls.append(f"(declare-const {mem} (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
+            decls.append(f"(declare-const {mem}n (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
+    primed_mem = {m: m + "n" for m in (memories or {})}
+    merged_env = dict(env)
+    merged_env.update({f"__primed_{n}": v for n, v in primed.items()})
+    for m in (memories or {}):
+        merged_env[f"__primed_{m}"] = primed_mem[m]
+    asserts = []
+    for n, nxt in transitions.items():
+        w = widths[n]
+        asserts.append(f"(assert (= {primed[n]} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
+    for mem, expr in (mem_transitions or {}).items():
+        elem_w, addr_w = memories[mem]
+        idx = _term(expr[1], widths, env, memories=memories, functions=functions)
+        idx = _coerce(idx, _term_width(expr[1], widths, memories, functions=functions), addr_w)
+        val = _term(expr[2], widths, env, memories=memories, functions=functions)
+        val = _coerce(val, _term_width(expr[2], widths, memories, functions=functions), elem_w)
+        asserts.append(f"(assert (= {primed_mem[mem]} (store {env[mem]} {idx} {val})))")
+    asserts += _render_assumes(assumes, widths, env, memories, functions)
+    asserts += _render_assumes(assumes, widths, primed, memories, functions)
+    if base and init_values:
+        for n, v in init_values.items():
+            w = widths[n]
+            if n in memories:
+                continue
+            if isinstance(v, bool):
+                bv = "#b1" if v else "#b0"
+                asserts.append(f"(assert (= {env[n]} {bv}))")
+            else:
+                asserts.append(f"(assert (= {env[n]} (_ bv{v} {w})))")
+    if not base and cond_pred is not None:
+        asserts.append(f"(assert {_pred(cond_pred, widths, env, memories=memories, functions=functions)})")
+    rewritten = _rewrite_transition_operand(operand, primed)
+    asserts.append(f"(assert (not {_pred(rewritten, widths, merged_env, memories=memories, functions=functions)}))")
+    for cube in (blocked_cubes or []):
+        parts = [_pred(["eq", ["read", n], v], widths, env, functions=functions)
+                 for n, v in sorted(cube.items())]
+        conj = parts[0]
+        for p2 in parts[1:]:
+            conj = f"(and {conj} {p2})"
+        asserts.append(f"(assert (not {conj}))")
+    names = " ".join(f"{env[n]} {primed[n]}" for n in widths)
+    return decls, asserts, names, env, primed
+
+
+def solve_smt_transition_base(operand, cond_pred, init_values, transitions,
+                              mem_transitions, widths, memories, functions=None,
+                              assumes=None) -> str:
+    decls, asserts, _, _, _ = _transition_asserts(
+        operand, cond_pred, init_values, transitions, mem_transitions, widths,
+        memories, functions, assumes, None, base=True)
+    return _run_smt(decls + asserts, "QF_AUFBV" if functions else "QF_ABV")
+
+
+def solve_smt_transition_step(operand, cond_pred, init_values, transitions,
+                              mem_transitions, widths, memories, functions=None,
+                              assumes=None, blocked_cubes=None) -> str:
+    decls, asserts, _, _, _ = _transition_asserts(
+        operand, cond_pred, init_values, transitions, mem_transitions, widths,
+        memories, functions, assumes, blocked_cubes, base=False)
+    return _run_smt(decls + asserts, "QF_AUFBV" if functions else "QF_ABV")
+
+
+def solve_smt_transition_step_model(operand, cond_pred, init_values,
+                                    transitions, mem_transitions, widths,
+                                    memories, functions=None, assumes=None,
+                                    blocked_cubes=None):
+    decls, asserts, names, env, primed = _transition_asserts(
+        operand, cond_pred, init_values, transitions, mem_transitions, widths,
+        memories, functions, assumes, blocked_cubes, base=False)
+    body = (f"(set-logic {'QF_AUFBV' if functions else 'QF_ABV'})\n" +
+            "\n".join(decls + asserts) + "\n(check-sat)\n(get-value (" + names + "))\n")
     with tempfile.NamedTemporaryFile("w", suffix=".smt2", delete=False) as f:
         f.write(body)
         path = Path(f.name)
     try:
-        proc = subprocess.run(["z3", str(path)], capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(["z3", str(path)], capture_output=True, text=True,
+                              timeout=60)
+    except Exception:
+        return "unknown", None, None
+    out = proc.stdout.strip()
+    if not out.startswith("sat"):
+        _dump_failed_model_query(body)
+        return ("unsat" if out.startswith("unsat") else "unknown"), None, None
+    def parse_vals(bindings):
+        vals = {}
+        for n, v in bindings.items():
+            m = re.search(rf"\({v}\s+(_ bv\d+ \d+|#b[01])\)", out)
+            if m:
+                vals[n] = (int(m.group(1).split()[1])
+                           if m.group(1).startswith("_ bv")
+                           else (1 if m.group(1) == "#b1" else 0))
+        return vals
+    return "sat", parse_vals(env), parse_vals(primed)
+
+
+def _run_smt(decls_and_asserts: List[str], logic: str = "QF_ABV",
+             timeout: int = 60) -> str:
+    body = f"(set-logic {logic})\n" + "\n".join(decls_and_asserts) + "\n(check-sat)\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".smt2", delete=False) as f:
+        f.write(body)
+        path = Path(f.name)
+    try:
+        proc = subprocess.run(["z3", str(path)], capture_output=True, text=True,
+                              timeout=timeout)
     except FileNotFoundError:
+        logger.warning("z3 binary not found; SMT query failed.")
+        return "unknown"
+    except subprocess.TimeoutExpired:
+        logger.warning("z3 timed out after %ds on a %s query.", timeout, logic)
         return "unknown"
     out = proc.stdout.strip()
     if out == "sat":
         return "sat"
     if out == "unsat":
         return "unsat"
+    # Diagnose `unknown`: list the constructs z3 cannot decide in the chosen
+    # logic (unquantified nonlinear/mixed-sort terms dominate in practice).
+    suspects = sorted({
+        op for op in ("mod", "div", "rem", "pow", "expt", "concat", "extract",
+                      "bv2nat", "int2bv", "to_int", "to_real", "forall", "exists")
+        if re.search(rf"\({op}\b", body)
+    })
+    if suspects:
+        logger.warning("z3 'unknown' likely from constructs: %s", ", ".join(suspects))
+    dump = _dump_failed_model_query(body)
+    detail = (proc.stderr or "").strip() or "(no stderr)"
+    logger.warning(
+        "z3 returned '%s' on a %s query: %s%s",
+        out or "(empty)", logic, detail[:300],
+        f" — query saved to {dump}" if dump else "")
     return "unknown"
+
+
+def _collect_mem_selects(expr, memories) -> List[Tuple[str, object]]:
+    """Return the `(mem, idx-expr)` pairs for every `mem_read` in `expr`."""
+    pairs: List[Tuple[str, object]] = []
+    if isinstance(expr, str):
+        expr = parse_sexpr(expr)
+
+    def walk(e):
+        if isinstance(e, list) and e:
+            if e[0] == "mem_read" and len(e) == 3 and e[1] in memories:
+                pairs.append((e[1], e[2]))
+            for a in e:
+                walk(a)
+    walk(expr)
+    return pairs
+
+
+def solve_smt_ind_step_model_with_memory(
+        inv_pred, transitions: Dict[str, str], mem_transitions: Dict[str, str],
+        widths, memories, blocked_cubes=None,
+        functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+        assumes=None):
+    """IND_STEP with models for memory-bearing designs.
+
+    ``blocked_cubes`` (optional) is a list of cubes whose conjunctions are
+    asserted false at the current state (model blocking for multi-CTI search);
+    each cube is ``(registers, memory_observations)`` with registers a
+    ``{name: int}`` mapping and memory_observations a
+    ``{(mem, idx-expr): int}`` mapping.
+    """
+    env: Dict[str, str] = {}
+    decls = _declare(env, widths, memories, functions=functions)
+    asserts = [f"(assert {_pred(inv_pred, widths, env, memories, functions=functions)})"]
+    primed: Dict[str, str] = dict(env)
+    for name, nxt in transitions.items():
+        w = widths[name]
+        p = name.replace("'", "_p") + "n"
+        primed[name] = p
+        decls.append(f"(declare-const {p} (_ BitVec {w}))")
+        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, memories=memories, functions=functions)}))")
+    for mem, nxt in mem_transitions.items():
+        elem_w, addr_w = memories[mem]
+        p = mem.replace("'", "_p") + "n"
+        primed[mem] = p
+        decls.append(f"(declare-const {p} (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
+        asserts.append(f"(assert (= {p} {_term(nxt, widths, env, memories=memories, functions=functions)}))")
+    asserts += _render_assumes(assumes, widths, env, memories=memories, functions=functions)
+    asserts += _render_assumes(assumes, widths, primed, memories=memories, functions=functions)
+    asserts.append(f"(assert (not {_pred(inv_pred, widths, primed, memories, functions=functions)}))")
+    for cube in (blocked_cubes or []):
+        regs, mem_obs = cube
+        parts = [_pred(f"(eq (read {n}) {v})", widths, env, memories=memories, functions=functions)
+                 for n, v in sorted(regs.items())]
+        parts += [_pred(f"(eq (mem_read {m} {idx}) {v})", widths, env, memories=memories, functions=functions)
+                  for (m, idx), v in sorted(mem_obs.items())]
+        conj = parts[0]
+        for part in parts[1:]:
+            conj = f"(and {conj} {part})"
+        asserts.append(f"(assert (not {conj}))")
+
+    pairs: List[Tuple[str, object]] = []
+    for text in ([inv_pred] + list(transitions.values()) + list(mem_transitions.values())):
+        for pair in _collect_mem_selects(text, memories):
+            if pair not in pairs:
+                pairs.append(pair)
+
+    get_terms = [f"{env[n]} {primed[n]}" for n in widths]
+    for mem, idx in pairs:
+        _e, addr_w = memories[mem]
+        get_terms.append(f"(select {env[mem]} {_term_at_width(idx, addr_w, widths, env, memories=memories, functions=functions)})")
+        get_terms.append(f"(select {primed[mem]} {_term_at_width(idx, addr_w, widths, primed, memories=memories, functions=functions)})")
+
+    body = (f"(set-logic {'QF_AUFBV' if functions else 'QF_ABV'})\n" + "\n".join(decls + asserts) +
+            "\n(check-sat)\n(get-value (" + " ".join(get_terms) + "))\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".smt2", delete=False) as f:
+        f.write(body)
+        path = Path(f.name)
+    try:
+        proc = subprocess.run(["z3", str(path)], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return ("unknown", None, None, None, None)
+    out = proc.stdout
+    if out.startswith("unsat"):
+        return ("unsat", None, None, None, None)
+    if out.startswith("sat"):
+        s_state: Dict[str, int] = {}
+        s_prime: Dict[str, int] = {}
+        for name in widths:
+            m = re.search(r"\(\(?" + re.escape(env[name]) + r"\s+#([bx])([0-9a-fA-F]+)\)", out)
+            if m:
+                s_state[name] = int(m.group(2), {"b": 2, "x": 16}[m.group(1)])
+            m = re.search(r"\(\(?" + re.escape(primed[name]) + r"\s+#([bx])([0-9a-fA-F]+)\)", out)
+            if m:
+                s_prime[name] = int(m.group(2), {"b": 2, "x": 16}[m.group(1)])
+        s_mem: Dict[Tuple[str, str], int] = {}
+        s_prime_mem: Dict[Tuple[str, str], int] = {}
+        for mem, idx in pairs:
+            idx_str = sexpr_render(idx)
+            cur = re.search(
+                r"\(select " + re.escape(env[mem]) + r"\s+[^)]*\)\s+#([bx])([0-9a-fA-F]+)\)", out)
+            if cur:
+                s_mem[(mem, idx_str)] = int(cur.group(2), {"b": 2, "x": 16}[cur.group(1)])
+            nxt = re.search(
+                r"\(select " + re.escape(primed[mem]) + r"\s+[^)]*\)\s+#([bx])([0-9a-fA-F]+)\)", out)
+            if nxt:
+                s_prime_mem[(mem, idx_str)] = int(nxt.group(2), {"b": 2, "x": 16}[nxt.group(1)])
+        return ("sat", s_state, s_prime, s_mem, s_prime_mem)
+    dump = _dump_failed_model_query(body)
+    logger.warning("SMT CTI model query failed (no sat/unsat verdict): %s%s",
+                   out[:400], f" — query saved to {dump}" if dump else "")
+    return ("unknown", None, None, None, None)
+
+
+def sexpr_render(expr) -> str:
+    """Render a parsed S-expression back to its string form."""
+    if isinstance(expr, list):
+        return "(" + " ".join(sexpr_render(x) for x in expr) + ")"
+    return str(expr)
+
+
+def solve_smt_reachability_with_memory(
+        init_values: Dict[str, int], transitions: Dict[str, str],
+        mem_transitions: Dict[str, str], widths, memories,
+        target_pred: str, depth: int,
+        functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+        assumes=None) -> str:
+    """Bounded reachability for memory-bearing designs (arrays per step).
+
+    SAT = `target_pred` reachable within `depth`; UNSAT = unreachable up to the
+    bound (bounded, not unbounded, unreachability).
+    """
+    env: Dict[str, str] = {}
+    decls = _declare(env, widths, memories, functions=functions)
+    asserts = []
+    for name, val in init_values.items():
+        w = widths[name]
+        asserts.append(f"(assert (= {env[name]} (_ bv{val} {w})))")
+    for mem, (elem_w, addr_w) in memories.items():
+        asserts.append(
+            f"(assert (= {env[mem]} ((as const "
+            f"(Array (_ BitVec {addr_w}) (_ BitVec {elem_w}))) (_ bv0 {elem_w}))))")
+
+    asserts += _render_assumes(assumes, widths, env, memories=memories, functions=functions)
+    target_at_steps = [f"{_pred(target_pred, widths, env, memories, functions=functions)}"]
+    cur: Dict[str, str] = dict(env)
+    cur_mems: Dict[str, str] = {m: env[m] for m in memories}
+    for step in range(depth):
+        nxt: Dict[str, str] = {}
+        for name in widths:
+            var = f"{name}_{step}"
+            nxt[name] = var
+            decls.append(f"(declare-const {var} (_ BitVec {widths[name]}))")
+        nxt_mems: Dict[str, str] = {}
+        for mem, (elem_w, addr_w) in memories.items():
+            var = f"{mem}_{step}"
+            nxt_mems[mem] = var
+            decls.append(f"(declare-const {var} (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
+        for name, nxt_expr in transitions.items():
+            env_rm = dict(cur)
+            env_rm.update(cur_mems)
+            asserts.append(f"(assert (= {nxt[name]} {_term_at_width(nxt_expr, widths[name], widths, env_rm, memories=memories, functions=functions)}))")
+        for mem, nxt_expr in mem_transitions.items():
+            env_step = dict(cur)
+            env_step.update(cur_mems)
+            asserts.append(f"(assert (= {nxt_mems[mem]} {_term(nxt_expr, widths, env_step, memories=memories, functions=functions)}))")
+        cur = nxt
+        cur_mems = nxt_mems
+        env_step2 = dict(cur)
+        env_step2.update(cur_mems)
+        asserts += _render_assumes(assumes, widths, env_step2, memories=memories, functions=functions)
+        target_at_steps.append(f"{_pred(target_pred, widths, env_step2, memories, functions=functions)}")
+
+    asserts.append(f"(assert (or {' '.join(target_at_steps)}))")
+    return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))

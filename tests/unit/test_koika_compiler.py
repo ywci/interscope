@@ -132,3 +132,17 @@ class TestCompileOCamlToVerilog(unittest.TestCase):
             [os.path.realpath(p) for p in actual_cmd],
             [os.path.realpath(p) for p in expected_cmd],
         )
+
+
+def test_widened_write_clamps_to_register_width():
+    """A 16-bit register written by an 18-bit sum renders with operands clamped
+    to the register width (wrapping) — no `bits_t 16 vs 18` TypeMismatch."""
+    from isir.lowering.koika_to_rtl import _coq_bits_expr
+    from isir.lowering.koika_to_rtl import _reg_ctor
+    from isir.utils.expr import parse_sexpr
+    widths = {_reg_ctor("x"): 16}
+    out = _coq_bits_expr(parse_sexpr("(add (read x) 131072)"), widths, 16)
+    # both operands are 16-bit: the register read stays bare and the literal
+    # renders as a wrapping 16-bit literal (`|16`d131072|`), so the sum is
+    # well-sorted against the 16-bit register write.
+    assert "(read0(Reg_X) + |16`d131072|)" in out

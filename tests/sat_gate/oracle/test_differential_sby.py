@@ -14,7 +14,7 @@ from isir.verification.sat_gate.compile_dyn import compile_ind_step
 from isir.verification.sat_gate.solver_oneshot import solve_cnf
 
 
-_KOIKA_COQ = get_project_root() / "tools" / "koika" / "_build" / "default" / "coq"
+_KOIKA_COQ = (get_project_root() / "third_party" / "koika" / "_build" / "default" / "coq")
 pytestmark = pytest.mark.skipif(
     shutil.which("sby") is None or not _KOIKA_COQ.exists(),
     reason="sby or the Kōika Coq library is not available",

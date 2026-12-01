@@ -63,6 +63,8 @@ class Function:
     body: Optional[Union[str, List]] = None
     recursive: bool = False  # lower to Coq Fixpoint instead of Definition
     measure: Optional[Union[str, List]] = None  # well-founded measure for Program Fixpoint
+    effect: str = "pure"  # pure | stateful (R10 state-passing convention)
+    contract: Optional[dict] = None  # pre/post/frame/axioms (R1 contract shape)
 
 
 @dataclass
@@ -134,6 +136,7 @@ class State:
     kind: str  # "register", "memory", "wire"
     type: Union[str, Dict]  # type specification
     initial: Optional[Any] = None
+    depth: Optional[int] = None  # sibling-form memory depth (flat emitters)
     attributes: List[str] = field(default_factory=list)  # stable, volatile, shadow
     evidence: Optional[EvidenceRef] = None  # single evidence reference
 

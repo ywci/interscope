@@ -194,7 +194,7 @@ For simulation, model checking, and proof.
   expression: <Expr>                       # reachability target
 ```
 
-In theorem‑prover backends, top‑level `assume` directives are translated into global `Axiom` declarations that constrain the environment for all subsequent proofs.  Per‑property assumptions are embedded directly into the respective theorem statements.
+In theorem‑prover backends, top‑level `assume` directives are translated into global `Axiom` declarations that constrain the environment for all subsequent proofs.  Per‑property assumptions are embedded directly into the respective theorem statements.  The SMT model‑checking route enforces both kinds of assumption in every query (base, step, model, and reachability), so fabricated free‑input states cannot certify spurious counterexamples.
 
 ### 3.9 Schedule (Concurrency Control)
 

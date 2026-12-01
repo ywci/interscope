@@ -500,6 +500,37 @@ class KoikaProver:
                     raise
             raise
 
+    def _inject_proven_transition_theorems(self, coq_file: Path,
+                                          current_theorem: str) -> None:
+        """P2.2 seeding: hint the design's already-PROVEN transition theorems
+        (``Theorem X_proved … Qed.``) so the fast skeleton's induction/`eauto`
+        can use them for theorem-only obligations.  Only Qed-terminated
+        theorems are hinted — Admitted placeholders are never used.
+        """
+        try:
+            content = coq_file.read_text(encoding="utf-8")
+        except Exception as e:
+            logger.warning("Could not read Coq file for transition-theorem seeding: %s", e)
+            return
+        injected = 0
+        for m in re.finditer(
+            rf'^Theorem\s+(\w+_proved)\s*:\s*([^\n]*?\bstep\b[^\n]*)\.(.*?)(?:Qed\.)',
+            content, re.MULTILINE | re.DOTALL,
+        ):
+            name = m.group(1)
+            if name == current_theorem or f"Hint Resolve {name}" in content:
+                continue
+            content = (
+                content[:m.end()]
+                + f"\nHint Resolve {name} : core.\n"
+                + content[m.end():]
+)
+            injected += 1
+        if injected:
+            coq_file.write_text(content, encoding="utf-8")
+            logger.info("Seeded %d proven transition theorem(s) as hints for '%s'.",
+                        injected, current_theorem)
+
     def _inject_shared_lemmas(self, coq_file: Path, shared_lemmas: List[str]) -> None:
         """Register cross-backend step-identities as `Hint Resolve` so the
         induction's `eauto` can use them.  Only lemmas declared in the file are
@@ -532,6 +563,30 @@ class KoikaProver:
         if injected:
             logger.info("Injecting %d shared lemma hint(s) into %s", injected, coq_file.name)
             _atomic_write(coq_file, content)
+
+    def _mc_evidence_exists(self, prop_name: str) -> bool:
+        """True when the evidence registry carries a proved inductive
+        invariant for `prop_name` (IC3/induction/sat routes).
+
+        Matches the design's rows AND name-less rows: the sat-route CLI
+        registration historically omitted the design name, and the pre-run's
+        evidence must seed the `exact` twin either way.
+        """
+        try:
+            from isir.evidence.registry import EvidenceRegistry
+            registry = EvidenceRegistry()
+            for design_filter in (self.spec_module.name, None):
+                entries = registry.list_evidence(
+                    evidence_type="inductive_invariant",
+                    status="proved",
+                    design_name=design_filter,
+                    limit=1000,
+                )
+                if any(e.get("property_name") == prop_name for e in entries):
+                    return True
+            return False
+        except Exception:
+            return False
 
     def _inject_mc_lemmas(self, coq_file: Path, theorem_name: str) -> None:
         if not self.use_mc_lemmas or self.spec_module is None:
@@ -570,6 +625,20 @@ class KoikaProver:
                 engine=eng,
                 limit=1000,
             ))
+        if not mc_entries:
+            # Cover the remaining registration variants: the sat-route CLI
+            # evidence uses engine `model_checking`, and older rows may or may
+            # not carry the design name — accept every combination so the
+            # injection works regardless of which phase registered the rows.
+            for eng in ("IC3", "induction", "model_checking"):
+                for dname in (design_name, None):
+                    mc_entries.extend(registry.list_evidence(
+                        evidence_type="inductive_invariant",
+                        status="proved",
+                        design_name=dname,
+                        engine=eng,
+                        limit=1000,
+                    ))
         if not mc_entries:
             logger.info("No MC-proved lemmas to inject for design '%s'.", design_name)
             return
@@ -624,6 +693,21 @@ class KoikaProver:
                 coq_stmt = _expr_to_coq(
                     operand_parsed, state_types, input_types, memory_names, as_prop=True
 )
+                # The theorem builder folds the property's `assumes` into the
+                # statement (`assumptions -> operand`); the injected lemma must
+                # carry the same shape or `exact` cannot unify the conclusions.
+                assumes = getattr(prop_op, "assumes", []) or []
+                assum_parts = []
+                for a in assumes:
+                    try:
+                        a_parsed = parse_sexpr(a) if isinstance(a, str) else a
+                        assum_parts.append(_expr_to_coq(
+                            a_parsed, state_types, input_types, memory_names,
+                            as_prop=True))
+                    except Exception:
+                        continue
+                if assum_parts:
+                    coq_stmt = f"({' /\\ '.join(assum_parts)} -> {coq_stmt})"
             except Exception as e:
                 logger.warning("Could not convert property '%s' to Coq: %s", prop_name, e)
                 continue
@@ -1517,12 +1601,15 @@ class KoikaProver:
         cmd = [self.coqc_path, "-R", str(workspace), "Test", str(coq_file)]
         logger.debug("Running coqc to collect errors: %s", " ".join(cmd))
         try:
+            env = dict(os.environ)
+            env["OCAMLRUNPARAM"] = "l=512M"
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=self.proof_timeout,
-                cwd=str(workspace)
+                cwd=str(workspace),
+                env=env
 )
         except subprocess.TimeoutExpired:
             return [{"line": "?", "char": "?", "type": "timeout", "message": "coqc timed out"}]
@@ -1725,12 +1812,15 @@ class KoikaProver:
         logger.info("Compiling with coqc: %s", " ".join(cmd))
         t0 = time.time()
         try:
+            env = dict(os.environ)
+            env["OCAMLRUNPARAM"] = "l=512M"
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=self.proof_timeout,
-                cwd=str(workspace)
+                cwd=str(workspace),
+                env=env
 )
             dt = time.time() - t0
             if result.returncode != 0:
@@ -1957,13 +2047,71 @@ class KoikaProver:
             name for name in self._find_invariant_lemmas(coq_file)
             if name.endswith("_mc")
         ]
+        # Seed the `exact` twin from the evidence registry as well: the MC
+        # pre-run registers the inductive-invariant evidence before the
+        # theorem phase, so the one-line close is available even if the
+        # injected lemma's file scan is ever stale.
+        if theorem_name.endswith("_proved"):
+            twin = f"{theorem_name[:-7]}_mc"
+            if twin not in mc_lemmas and self._mc_evidence_exists(theorem_name[:-7]):
+                mc_lemmas.append(twin)
+
+
         # Combinational-equivalence theorems quantify only over `inputs`
         # (no `reachable`/`step`), so they get a pure `skel` body rather than
         # the reachability induction.
         is_combinational = "reachable" not in match.group(0)
         candidates = []
         if is_combinational:
-            # Direct (no-backtracking) tactic first: transition/combination
+            if "step" in match.group(0):
+                # Transition theorems first with the cheap inversion bodies (the
+                # direct tactic below compiles slowly on mul-heavy designs).
+                candidates.append(
+                    "Proof.\n"
+                    "  intros s inputs s' Hstep.\n"
+                    "  inversion Hstep; subst; simpl.\n"
+                    "  eauto.\n"
+                    "Qed."
+)
+                candidates.append(
+                    "Proof.\n"
+                    "  intros s inputs s' Hstep.\n"
+                    "  inversion Hstep; subst; simpl.\n"
+                    "  lia.\n"
+                    "Qed."
+)
+                # Split-parent scoping: the theorem is the CONJUNCTION over
+                # the split children (each `child_cond -> operand@child_state`);
+                # split the goal, destruct the child's condition, and close
+                # each arithmetic subgoal with lia.
+                candidates.append(
+                    "Proof.\n"
+                    "  intros. split; intros Hc;\n"
+                    "    repeat (match goal with [ H : _ /\\ _ |- _ ] => destruct H end);\n"
+                    "    simpl in *; lia.\n"
+                    "Qed."
+)
+                candidates.append(
+                    "Proof.\n"
+                    "  intros. split; intros Hc;\n"
+                    "    repeat (match goal with [ H : _ /\\ _ |- _ ] => destruct H end);\n"
+                    "    simpl in *; eauto.\n"
+                    "Qed."
+)
+                # Split-parent conjuncts with wrapped (mod 2^w) updates: the
+                # child conditions bound the operands below the wrap, so
+                # Nat.mod_small eliminates the mod and lia closes the goal.
+                candidates.append(
+                    "Proof.\n"
+                    "  intros. split; intros Hc;\n"
+                    "    repeat (match goal with [ H : _ /\\ _ |- _ ] => destruct H end);\n"
+                    "    simpl in *;\n"
+                    "    repeat (match goal with [ |- context[?x mod 256] ] =>\n"
+                    "      rewrite (Nat.mod_small x 256) by lia end);\n"
+                    "    lia.\n"
+                    "Qed."
+)
+            # Direct (no-backtracking) tactic: transition/combination
             # theorems are definitional equalities — destruct the conjunction,
             # rewrite the bool/eq hypotheses, reduce Nat.eqb, destruct the
             # remaining `if` conditions, and close by reflexivity/contradiction.
@@ -1984,6 +2132,17 @@ class KoikaProver:
                 "  all: try reflexivity.\n"
                 "  all: try (exfalso; match goal with [ H : ?b <> ?b |- _ ] => apply H; reflexivity end).\n"
                 "Qed."
+)
+            # Transition theorems whose conclusion is the composed next-state
+            # projection reduce to the operand's RHS under computation;
+            # vm_compute avoids the simpl/stack overflow on these large terms.
+            if "inputs : inputs" in match.group(0):
+                candidates.append(
+                    "Proof.\n"
+                    "  intros s inputs H.\n"
+                    "  vm_compute.\n"
+                    "  reflexivity.\n"
+                    "Qed."
 )
             candidates.append(
                 "Proof.\n"
@@ -2060,10 +2219,46 @@ class KoikaProver:
                 "Qed."
 )
 
+        # Step 1 (per-attempt twin gate): re-scan the file and re-query the
+        # registry right before the candidate loop, then PREPEND the one-line
+        # `exact` as candidate 1 so it is always tried first.  The check is
+        # deliberately fresh: later-arriving evidence (e.g. sat-route rows
+        # registered between construction and the first attempt) still fires.
+        if theorem_name.endswith("_proved"):
+            twin = f"{theorem_name[:-7]}_mc"
+            twin_in_file = twin in [n for n in self._find_invariant_lemmas(coq_file)]
+            twin_in_registry = self._mc_evidence_exists(theorem_name[:-7])
+            logger.info(
+                "twin gate for %s: in_file=%s registry=%s",
+                theorem_name, twin_in_file, twin_in_registry)
+            if twin_in_file or twin_in_registry:
+                if "(inputs : inputs)" in match.group(0):
+                    one_liner = (
+                        "Proof.\n"
+                        "  intros s inputs Hreach.\n"
+                        f"  exact ({twin} s inputs Hreach). (* closed via model checking *)\n"
+                        "Qed."
+)
+                else:
+                    one_liner = (
+                        "Proof.\n"
+                        "  intros s Hreach.\n"
+                        f"  exact ({twin} s Hreach). (* closed via model checking *)\n"
+                        "Qed."
+)
+                # Drop any later duplicate of the same one-liner (the generic
+                # branch appends its own when the membership test matches).
+                candidates = [c for c in candidates
+                              if f"exact ({twin}" not in c]
+                candidates.insert(0, one_liner)
         workspace = self._workspace_for(coq_file)
         succeeded = False
         try:
-            for proof in candidates:
+            for i, proof in enumerate(candidates):
+                first_line = proof.strip().splitlines()[0] if proof.strip() else "<empty>"
+                logger.info(
+                    "Recursive skeleton '%s': candidate %d/%d begins '%s'.",
+                    theorem_name, i + 1, len(candidates), first_line)
                 new_block = match.group(0).replace("Admitted.", proof)
                 new_content = original.replace(match.group(0), new_block, 1)
                 if "Ltac skel_close" not in new_content:

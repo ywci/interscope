@@ -59,6 +59,16 @@ class RocqClient:
             coqc_path: Optional path to the `coqc` executable for fallback.
             on_notification: Optional callback for server notifications.
         """
+        if rocq_mcp_path == "rocq-mcp" and shutil.which("rocq-mcp") is None:
+            # Fall back to the project venv's console script (pip-installed
+            # into .venv/bin by install.sh / the external install).
+            try:
+                from isir.utils.config_loader import get_project_root
+                candidate = get_project_root() / ".venv" / "bin" / "rocq-mcp"
+                if candidate.exists():
+                    rocq_mcp_path = str(candidate)
+            except Exception:
+                pass
         self.rocq_mcp_path = rocq_mcp_path
         self.timeout = timeout
         self.cwd = cwd.resolve() if cwd is not None else None

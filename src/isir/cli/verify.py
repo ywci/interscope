@@ -127,6 +127,10 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
                         help="Disable MC lemma injection (ablation)")
     parser.add_argument("--mc-engine", choices=["bmc", "induction"], default=None,
                         help="Model-checking engine for MC-gating: bmc (bounded, unsound for invariants) or induction (IC3/k-induction, sound)")
+    parser.add_argument("--mc-route", choices=["sby", "sat"], default="sat",
+                        help="Model-checking route: sat (SMT induction over the full design, memories included; falls back to sby when unsolvable, with dual-encoder agreement on sby-compatible designs) or sby (cuttlec-extracted RTL, drops unsupported ops with warnings)")
+    parser.add_argument("--mc-inputs", choices=["free", "driven"], default="free",
+                        help="Input environment for the sat route: free (sound, any input sequence) or driven (inputs pinned to all-ones, matching the sby route)")
     parser.add_argument("--no-cowork", action="store_true",
                         help="Disable the koika_acl2 co-work dispatch: downgrade to single-backend Koika (ablation)")
     parser.add_argument("--sat-gate", action="store_true",
@@ -143,12 +147,19 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
 
 
 def _extract_width(data_type: str) -> Optional[int]:
-    """Return bit width from a type string like 'bits<8>'."""
+    """Return bit width from a type string like 'bits<8>' or 'signed<bits<16>>'."""
     if data_type == "bool":
         return 1
+    if not isinstance(data_type, str):
+        return None
     if data_type.startswith("bits<"):
         try:
             return int(data_type[5:-1])
+        except ValueError:
+            pass
+    elif data_type.startswith("signed<bits<"):
+        try:
+            return int(data_type[12:-2])
         except ValueError:
             pass
     return None
@@ -458,7 +469,10 @@ def verify_spec(args: argparse.Namespace) -> int:
                 # co-work (`koika_acl2`) obligations too: `--backend koika`
                 # proves their Kōika side, `--backend acl2` their ACL2 side.
                 if po_canon == target_backend or (
-                        target_backend in ("koika", "acl2") and po_canon == "koika_acl2"):
+                        target_backend in ("koika", "acl2") and po_canon == "koika_acl2") or (
+                        target_backend == "koika_acl2" and po_canon in ("koika", "acl2")):
+                    # `koika_acl2` covers both pure single-backend obligations
+                    # and the co-work ones, so it is a valid default target.
                     filtered.append(po)
         if not filtered:
             logger.warning(f"No proof obligations match backend '{args.backend}'.")
@@ -569,6 +583,20 @@ def verify_spec(args: argparse.Namespace) -> int:
         logger.info("Provided inline-asserted RTL path for automatic MC lemma injection.")
 
     results: List[ProofObligationResult] = []
+
+    # P2 (cold-run closure): populate the MC-lemma evidence registry BEFORE the
+    # theorem phase so the fast skeleton can `exact {prop}_mc` on a cold run.
+    # The proof phase repeats this pre-run; both are idempotent.
+    if theorem_obligations and config.get("provers", {}).get("koika", {}).get("use_mc_lemmas", False):
+        try:
+            from isir.verification.proof.proof_skill import prepare_model_check_lemmas
+            prepare_model_check_lemmas(
+                spec_module, config,
+                rtl_file_path=str(rtl_file) if rtl_file and Path(rtl_file).exists() else None,
+                assertions_file_path=str(assertions_file) if assertions_file else None,
+            )
+        except Exception as e:
+            logger.warning("CLI-level MC pre-run failed (the proof phase will retry): %s", e)
 
     if theorem_obligations:
         backend_files: Dict[str, str] = {}
@@ -858,6 +886,57 @@ def verify_spec(args: argparse.Namespace) -> int:
                 _print_perf_stats(stats)
 
     if mc_obligations:
+        sat_verdicts: Dict[str, Any] = {}
+        driven_verdicts: Dict[str, Any] = {}
+        input_mode = getattr(args, "mc_inputs", "free")
+        # SMT route (Path B): full-design inductive checks via the SAT-gate
+        # encoders, memories included.  Unresolved obligations fall back to the
+        # sby route below; on sby-compatible designs the sby verdict is also
+        # computed as the dual-encoder agreement check (both encoders run with
+        # driven inputs, since that is the sby route's environment).
+        if getattr(args, "mc_route", "sby") == "sat":
+            from isir.verification.mc_smt import run_smt_mc
+            from isir.lowering.rtl_differential import _long_path_skips
+            sby_compatible = not _long_path_skips(spec_module)
+            fallback = []
+            for po in mc_obligations:
+                prop = po.get("property") if isinstance(po, dict) else getattr(po, "property", "?")
+                res = run_smt_mc(spec_module, prop, input_mode=input_mode)
+                if res is None:
+                    fallback.append(po)
+                    continue
+                logger.info("SMT MC: '%s' -> %s", prop, res.get("status"))
+                if sby_compatible:
+                    # Keep the obligation for the sby loop: its verdict is the
+                    # dual-encoder cross-check (results are merged afterwards).
+                    sat_verdicts[prop] = res
+                    driven_verdicts[prop] = (
+                        res if input_mode == "driven"
+                        else run_smt_mc(spec_module, prop, input_mode="driven")
+                    )
+                    fallback.append(po)
+                    continue
+                # Memory/arithmetic design: no sby cross-check is possible —
+                # accept the sat verdict now and record the evidence.
+                if res.get("status") == "proved":
+                    logger.info(f"  PASS: {prop} (model checking, sat)")
+                    _safe_register_mc_evidence(spec_module, prop, res)
+                    results.append(ProofObligationResult(
+                        property=prop, status=Status.PASS, backend="model_checking",
+                        details=res.get("details"),
+))
+                else:
+                    logger.error(f"  FAIL: {prop} (model checking, sat): {res.get('error')}")
+                    _safe_register_mc_evidence(spec_module, prop, res)
+                    results.append(ProofObligationResult(
+                        property=prop, status=Status.FAIL, backend="model_checking",
+                        error_message=res.get("error"),
+))
+            mc_obligations = fallback
+            if not mc_obligations:
+                return _finish_summary(results, args)
+
+        sby_start_idx = len(results)
         logger.info(f"Running model checking for {len(mc_obligations)} obligation(s).")
         mc_dir = out_dir / "model_check"
         mc_dir.mkdir(exist_ok=True)
@@ -980,6 +1059,57 @@ def verify_spec(args: argparse.Namespace) -> int:
                     duration=mc_result.get("duration")
 ))
 
+        # Dual-encoder agreement gate (sat route): the sby route always runs
+        # with driven inputs, so the cross-check compares the DRIVEN sat
+        # verdict against the sby result.  A concrete driven-mode disagreement
+        # refuses both verdicts; otherwise the primary sat verdict (free
+        # inputs by default — the sound environment) stands, since a
+        # replay-verified free-input counterexample must never be hidden by an
+        # input-forced sby PASS.
+        if sat_verdicts:
+            sby_by_prop = {
+                r.property: r for r in results[sby_start_idx:]
+                if getattr(r, "backend", "") == "model_checking"
+            }
+            for prop, sat_res in sat_verdicts.items():
+                sby_res = sby_by_prop.get(prop)
+                driven_res = driven_verdicts.get(prop)
+                refuse = False
+                if sby_res is not None and driven_res is not None:
+                    driven_pass = driven_res.get("status") == "proved"
+                    sby_pass = sby_res.status == Status.PASS
+                    if driven_pass != sby_pass:
+                        refuse = True
+                        logger.error(
+                            "Dual-encoder DISAGREEMENT on '%s': sat-driven=%s sby=%s — refusing both verdicts.",
+                            prop, driven_res.get("status"), sby_res.status)
+                if refuse and sby_res is not None:
+                    for i, r in enumerate(results):
+                        if r is sby_res:
+                            results[i] = ProofObligationResult(
+                                property=prop, status=Status.ERROR,
+                                backend="model_checking",
+                                error_message="dual-encoder disagreement (sat vs sby)")
+                            break
+                    continue
+                # The primary sat verdict stands in place of the sby-appended
+                # result (or is appended when sby never produced one).
+                if sby_res is not None:
+                    for i, r in enumerate(results):
+                        if r is sby_res:
+                            if sat_res.get("status") == "proved":
+                                results[i] = ProofObligationResult(
+                                    property=prop, status=Status.PASS,
+                                    backend="model_checking",
+                                    details=sat_res.get("details"))
+                                _safe_register_mc_evidence(spec_module, prop, sat_res)
+                            else:
+                                results[i] = ProofObligationResult(
+                                    property=prop, status=Status.FAIL,
+                                    backend="model_checking",
+                                    error_message=sat_res.get("error"))
+                            break
+
     return _finish_summary(results, args)
 
 
@@ -1065,7 +1195,12 @@ def _safe_register_mc_evidence(spec_module, prop_name: str, mc_result: Dict[str,
             status=status,
             property_name=prop_name
 )
-        add_evidence_to_registry(evidence, property_name=prop_name)
+        # Fix A: carry the design name so design-filtered registry queries
+        # (the MC-lemma injection and the `exact`-twin seeding) can find the
+        # sat-route evidence on a fresh run.
+        add_evidence_to_registry(
+            evidence, property_name=prop_name,
+            design_name=getattr(spec_module, "name", None))
         logger.info(f"Model‑checking evidence registered for {prop_name}")
     except Exception as e:
         logger.warning(f"Failed to register model‑checking evidence: {e}")

@@ -23,6 +23,12 @@ cd "$SCRIPT_DIR"
 if [[ -d "$SCRIPT_DIR/.venv/bin" ]]; then
     export PATH="$SCRIPT_DIR/.venv/bin:$PATH"
 fi
+# The installer links built binaries (ACL2's saved image, and any future
+# third-party tools) under third_party/bin; put it on the PATH the same way
+# so `--verify` finds them without manual setup.
+if [[ -d "$SCRIPT_DIR/third_party/bin" ]]; then
+    export PATH="$SCRIPT_DIR/third_party/bin:$PATH"
+fi
 # Load optional local secrets/overrides (e.g. DEEPSEEK_API_KEY, DEEPSEEK_API_BASE)
 # from .env and shell profiles. These are needed by the LLM-dependent
 # integration tests and PERF. Only non-empty values are imported, and existing
@@ -203,13 +209,18 @@ run_clean_all() {
 }
 
 run_verify_examples() {
-    local backend="koika"
+    local backend="koika_acl2"
+    local example_filter=""
     local pass_args=()
     local quiet=1
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --backend|-b)
-                backend="${2:-koika}"
+                backend="${2:-koika_acl2}"
+                shift 2
+                ;;
+            --example|-e)
+                example_filter="${2:-}"
                 shift 2
                 ;;
             --debug)
@@ -227,10 +238,14 @@ run_verify_examples() {
     local examples=()
     local f
     for f in examples/*/*.isir; do
-        [[ -f "$f" ]] && examples+=("$f")
+        [[ -f "$f" ]] || continue
+        if [[ -n "$example_filter" && "$(basename "$f" .isir)" != "$example_filter" ]]; then
+            continue
+        fi
+        examples+=("$f")
     done
     if [[ ${#examples[@]} -eq 0 ]]; then
-        log_error "No .isir files found under examples/"
+        log_error "No .isir files found under examples/ (filter: '${example_filter:-all}')"
     fi
 
     local total=${#examples[@]}
@@ -241,15 +256,24 @@ run_verify_examples() {
     local ok=0
 
     echo ""
-    log_info "Verifying ${total} example(s) with backend '${backend}'..."
+    if [[ "$backend" == "all" ]]; then
+        log_info "Verifying ${total} example(s) with ALL obligations (theorem proving + model checking)..."
+    else
+        log_info "Verifying ${total} example(s) with backend '${backend}'..."
+    fi
     echo ""
 
     local skipped=0
     for f in "${examples[@]}"; do
         name="$(basename "$f" .isir)"
+        local cmd=()
+        cmd+=(env PYTHONPATH=src .venv/bin/python -m isir.cli.verify "$f")
+        if [[ "$backend" != "all" ]]; then
+            cmd+=(--backend "$backend")
+        fi
+        cmd+=("${pass_args[@]+"${pass_args[@]}"}")
         local out rc
-        out=$(env PYTHONPATH=src .venv/bin/python -m isir.cli.verify \
-                "$f" --backend "$backend" "${pass_args[@]+"${pass_args[@]}"}" 2>&1) && rc=0 || rc=$?
+        out=$("${cmd[@]}" 2>&1) && rc=0 || rc=$?
         if [[ $quiet -eq 0 ]]; then
             echo ""
             log_info "--- ${name} ---"

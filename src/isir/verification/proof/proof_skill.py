@@ -63,6 +63,21 @@ class ModelCheckProver:
             }
 
 
+def prepare_model_check_lemmas(spec_module, config,
+                                rtl_file_path=None, assertions_file_path=None):
+    """CLI-level pre-run: populate the MC-lemma evidence registry BEFORE the
+    theorem phase, so the fast skeleton's `exact {prop}_mc` shortcut has its
+    lemmas on a cold run.  Idempotent with the in-proof-phase pre-run.
+    """
+    skill = LLMProofSkill(config=config)
+    context = {"spec_module": spec_module}
+    if rtl_file_path:
+        context["rtl_file_path"] = rtl_file_path
+    if assertions_file_path:
+        context["assertions_file_path"] = assertions_file_path
+    skill._prepare_model_check_lemmas(context)
+
+
 class LLMProofSkill(ProofSkill):
     """Proof skill that combines PERF, linear provers, and model checking."""
 
@@ -241,9 +256,20 @@ class LLMProofSkill(ProofSkill):
         rtl_path = context.get("rtl_file_path")
         assertions_path = context.get("assertions_file_path")
         if not rtl_path:
+            # The sby route needs the prep-generated RTL; when it is missing
+            # (e.g. Kōika RTL generation failed in this environment), fall back
+            # to the SMT route so the MC lemmas are still populated and the
+            # byte-identical `exact …_mc` shortcut stays available on cold runs.
             logger.warning(
-                "Cannot run model checking pre‑pass: missing RTL path."
+                "Model checking pre-pass: no RTL path; populating MC lemmas "
+                "via the SMT route instead."
 )
+            for po in mc_obligations:
+                try:
+                    self._pre_run_mc_sat_one(spec_module, po, design_name)
+                except Exception as e:
+                    logger.error("SMT MC pre-run exception: %s", e)
+            self._mc_prepared[design_name] = True
             return
 
         logger.info(
@@ -262,10 +288,39 @@ class LLMProofSkill(ProofSkill):
                         po.get("property") if isinstance(po, dict) else getattr(po, "property", "?"),
                         result.error_message,
 )
+                    self._pre_run_mc_sat_one(spec_module, po, design_name)
             except Exception as e:
                 logger.error("Model‑checking pre‑run exception: %s", e)
+                self._pre_run_mc_sat_one(spec_module, po, design_name)
 
         self._mc_prepared[design_name] = True
+
+    def _pre_run_mc_sat_one(self, spec_module, po, design_name: str) -> None:
+        """Populate the MC evidence registry from the SMT route (full design).
+
+        Registers the inductive-invariant evidence under engine ``induction``
+        so the theorem phase's MC-lemma injection picks it up on cold runs.
+        """
+        prop = po.get("property") if isinstance(po, dict) else getattr(po, "property", "?")
+        from isir.verification.mc_smt import run_smt_mc
+        res = run_smt_mc(spec_module, prop)
+        if not res or res.get("status") != "proved":
+            logger.info("SMT MC pre-run: no inductive verdict for '%s'.", prop)
+            return
+        try:
+            from isir.evidence.annotator import create_evidence_ref, add_evidence_to_registry
+            evidence = create_evidence_ref(
+                evidence_type="inductive_invariant",
+                ref_type="local_id",
+                ref_value=f"local:{prop}",
+                engine="induction",
+                status="proved",
+                property_name=prop,
+)
+            add_evidence_to_registry(evidence, property_name=prop, design_name=design_name)
+            logger.info("Registered SMT-route model-checking evidence for '%s'.", prop)
+        except Exception as e:
+            logger.warning("Failed to register SMT-route MC evidence: %s", e)
 
     def _sat_gate_live(self):
         """Lazily initialize the persistent SAT-gate live hook."""
@@ -756,6 +811,10 @@ class LLMProofSkill(ProofSkill):
                 # fast skeleton so its `eauto` can use them.
                 temp_prover._inject_shared_lemmas(
                     Path(coq_file), context.get("shared_lemmas") or [])
+                # P2.2: seed the skeleton with the design's proven transition
+                # theorems (Qed-only) for theorem-only obligations.
+                temp_prover._inject_proven_transition_theorems(
+                    Path(coq_file), theorem_name)
 
                 if self._analysis:
                     hints_str = self._build_structural_hints_string()

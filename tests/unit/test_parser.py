@@ -770,3 +770,86 @@ module:
     assert "(eq (read a_q) 3)" in invs[0]["operand"]
     assert mod.get("properties", []) == []
     assert mod.get("proof_obligations", []) == []
+
+
+def test_rule_actions_plural_alias_warns_and_parses():
+    """`actions:` (plural) is accepted as an alias for `action:` with a warning
+    — previously it parsed to an empty action list, silently hollowing the
+    generated design."""
+    import logging
+    src = '''
+isir_version: "0.1"
+module:
+  name: alias_rule
+  resets:
+    - name: rst
+      polarity: active_high
+      async: false
+      affects: all
+  state:
+    - name: acc
+      kind: register
+      type: "bits<8>"
+      initial: 0
+  rules:
+    - name: inc
+      condition: "true"
+      actions:
+        - "(write acc (add (read acc) 1))"
+'''
+    import tempfile, os
+    with tempfile.NamedTemporaryFile("w", suffix=".isir", delete=False) as f:
+        f.write(src)
+        path = f.name
+    try:
+        spec = parse_isir(path)
+    finally:
+        os.unlink(path)
+    rule = spec.module.rules[0]
+    assert rule.action == ["(write acc (add (read acc) 1))"]
+
+
+def test_r1_shape_function_declaration_parses():
+    """R1's function shape (inputs/output/effect/contract) parses leniently."""
+    src = '''
+isir_version: "0.1"
+module:
+  name: r1fn
+  resets:
+    - name: rst
+      polarity: active_high
+      async: false
+      affects: all
+  functions:
+    - name: OsMemAlloc
+      arity: 1
+      inputs:
+        - name: size
+          type: "bits<32>"
+      output: "bits<64>"
+      effect: stateful
+      contract:
+        pre: "(gt (read size) 0)"
+        post: "(neq (read ret) 0)"
+        frame: [ "mem" ]
+        axioms: [ "alloc_returns_fresh" ]
+  state:
+    - name: acc
+      kind: register
+      type: "bits<64>"
+      initial: 0
+'''
+    import tempfile, os
+    with tempfile.NamedTemporaryFile("w", suffix=".isir", delete=False) as f:
+        f.write(src)
+        path = f.name
+    try:
+        spec = parse_isir(path)
+    finally:
+        os.unlink(path)
+    fn = spec.module.functions[0]
+    assert fn.name == "OsMemAlloc"
+    assert [(p.name, p.type) for p in fn.params] == [("size", "bits<32>")]
+    assert fn.return_type == "bits<64>"
+    assert fn.effect == "stateful"
+    assert fn.contract is not None and fn.contract.get("pre") == "(gt (read size) 0)"

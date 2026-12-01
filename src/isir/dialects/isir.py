@@ -67,6 +67,7 @@ class SpecStateOp(Operation):
     state_name: str = ""
     kind: str = ""  # register, memory, wire
     data_type: str = ""  # "bits<8>", "int", "bool", etc.
+    depth: Optional[int] = None  # sibling-form memory depth (flat emitters)
     initial: Optional[Any] = None
     attributes: List[str] = field(default_factory=list)
 

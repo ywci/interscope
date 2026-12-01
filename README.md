@@ -7,7 +7,7 @@ The project provides:
 - A **YAML‑based specification language** (`.isir` files).
 - **Unified assertion dialect** lowering to SVA, VHDL PSL, or Verilog OVL.
 - **Dual proof backends** (Kōika/Coq + ACL2) with LLM‑assisted proof generation and iterative repair, plus a **co‑work backend** (`koika_acl2`) that proves hard sub‑goals concurrently in both assistants.
-- **Model checking** of generated assertions using SymbiYosys (sby).
+- **Model checking** via full‑design SMT induction (the `sat` route, default) with SymbiYosys (`sby`) as the fallback on reduced designs.
 - **Trace lifting** from Verilator VCD simulations back to abstract ISIR traces.
 - **Two independent ISIR→RTL lowering paths** — a self-contained *direct* (short) path and the *Kōika* (long) path — plus a **differential harness** that replays both and reports agreement, and a **reference interpreter** that cross-checks the direct path semantically (76/76 example designs agree as of the upstream snapshot).
 - **Evidence registry** for tracking proven theorems, counterexamples, and coverage.
@@ -38,13 +38,13 @@ cd interscope
 ./install.sh
 ```
 
-`install.sh` sets up a Python virtual environment (via `uv`) and attempts to install external verification tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys + Z3). If automatic installation fails, it prints clear manual instructions.
+`install.sh` sets up a Python virtual environment (via `uv`) and attempts to install external verification tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys + Z3, and iverilog for the RTL‑candidate tests). Where a package manager is blocked it falls back to source builds inside the workspace (ACL2 via SBCL, iverilog via the GNU m4 → autoconf → bison chain, all venv/`third_party`‑prefixed). If automatic installation fails, it prints clear manual instructions. The rocq interactive tools additionally need petanque (`pet`, from coq‑lsp) — see the install output.
 
 ### Installer Options
 
 | Flag | Effect |
 |------|--------|
-| `--no-external` | Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys). Only the Python venv and core Python dependencies are set up. |
+| `--no-external` | Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys, iverilog). Only the Python venv and core Python dependencies are set up. |
 | `--install-koika-switch` | Automatically create the dedicated Kōika opam switch (OCaml 4.14.2 + Coq 8.18.0). Without this flag, the installer exits with the exact `opam switch create` command to run manually. |
 | `-h`, `--help` | Show the installer's own help text. |
 
@@ -152,7 +152,7 @@ These global options apply to all commands (`compile`, `verify`, `sim`, etc.).
 | `./run.sh --check <trace.yaml>` | Check properties against an abstract trace (schema‑validated by default). |
 | `./run.sh --query ...` | Query the evidence registry (SQLite) – supports `export`, `stats`, and `filter` sub‑commands. |
 | `./run.sh --test unit\|integration\|all` | Run the unit / integration / full test suites. |
-| `./run.sh --verify-examples [--backend NAME]` | Verify every `.isir` under `examples/` and print a pass/fail summary. Defaults to the `koika` backend; use `--backend` to pick another. |
+| `./run.sh --verify-examples [--backend NAME] [--example NAME]` | Verify every `.isir` under `examples/` and print a pass/fail summary. Defaults to the `koika_acl2` backend (which also covers pure `koika`/`acl2` obligations); `--backend all` runs every obligation (theorem proving + model checking); `--example` restricts to one design. |
 | `./run.sh --verify-semantics` | Type-check the ISIR Coq semantics (`src/semantics/isir.v` + `koika/*.v`). |
 | `./run.sh --verify-acl2` | Verify the ISIR to ACL2 path: books load, combinational proof gate, lowering, differential check, candidate RTL conformance, example `ld`. |
 | `./run.sh --refine-check <file> ...` | Lowering-refinement evidence per item. |
@@ -189,6 +189,7 @@ For compatibility, the old `--command` style is still accepted. The newer unifie
 - `--no-reflection` : Disable reflection feedback (ablation).
 - `--mc-lemmas` / `--no-mc-lemmas` (verify) : Enable/disable model-checking lemma injection (MC gating) for Koika — ablation.
 - `--sat-gate` (verify) : Run the SAT-gate bounded-SAT pre-filter on inductive obligations (see [SAT-Gating](#sat-gating)).
+- `--mc-route sby|sat` (verify) : Model-checking route. `sat` (default) runs SMT induction over the full design — memories included — with dual-encoder agreement on sby-compatible designs and sby fallback; `sby` checks the cuttlec-extracted RTL (unsupported ops dropped with warnings).
 - `--no-cowork` (verify) : Disable the `koika_acl2` co-work dispatch, downgrading it to single-backend Koika — ablation.
 - `--search linear|perf|mcts` (verify) : Choose the proof search strategy (PERF is the default; `linear` is the greedy repair prover, `mcts` the de‑coupled UCB1 search).
 - `--dry-run` : Parse and validate only; do not execute provers.

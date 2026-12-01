@@ -7,15 +7,23 @@
 import re
 from typing import Dict, List, Optional, Tuple
 
+from isir.utils.expr import parse_sexpr
+
 
 def _extract_width(data_type: str) -> Optional[int]:
     if data_type == "bool":
         return 1
-    if isinstance(data_type, str) and data_type.startswith("bits<"):
-        try:
-            return int(data_type[5:-1])
-        except ValueError:
-            return None
+    if isinstance(data_type, str):
+        if data_type.startswith("bits<"):
+            try:
+                return int(data_type[5:-1])
+            except ValueError:
+                return None
+        if data_type.startswith("signed<bits<"):
+            try:
+                return int(data_type[12:-2])
+            except ValueError:
+                return None
     return None
 
 
@@ -37,28 +45,125 @@ def widths_of(spec_module) -> Dict[str, int]:
     return widths
 
 
+def _sequential_order(spec_module, rules):
+    """The ordered rules for a sequential schedule, resolving pre-split
+    parent names in ``rule_order`` via the splitter's ``parent:`` tags."""
+    schedule = getattr(spec_module, "schedule", None) or getattr(spec_module, "schedule_op", None)
+    order = getattr(schedule, "rule_order", None) if schedule is not None else None
+    if not order or getattr(schedule, "kind", None) != "sequential":
+        return None
+    by_name = {getattr(r, "rule_name", None): r for r in rules}
+    ordered = []
+    for name in order:
+        if name in by_name:
+            ordered.append(by_name[name])
+        else:
+            children = [r for r in rules if f"parent:{name}" in (getattr(r, "rule_attributes", None) or [])]
+            ordered.extend(sorted(children, key=lambda r: getattr(r, "rule_name", "")))
+    return ordered or None
+
+
 def transitions_of(spec_module) -> Dict[str, str]:
     """Return register -> combined next-state S-expression.
 
     Multiple rules writing the same register are merged into a nested
-    ``(ite cond expr (ite … (read reg)))``, first rule wins.
+    ``(ite cond expr (ite … (read reg)))``, first rule wins.  Sequential
+    schedules chain the rules instead: each stage's condition and write
+    expressions are substituted over the previous stage's values, so the
+    merged single step matches the RTL's sequential lifecycle.
     """
-    writes: Dict[str, List[Tuple[str, str]]] = {}
-    for rule in getattr(spec_module, "rule_ops", []) or []:
-        cond = getattr(rule, "condition", None) or "true"
-        for action in getattr(rule, "actions", []) or []:
-            m = re.match(r"\(write\s+(\w+)\s+(.+)\)\s*$", action.strip())
-            if m:
-                reg, expr = m.group(1), m.group(2).strip()
-                writes.setdefault(reg, []).append((cond, expr))
+    rules = [r for r in getattr(spec_module, "rule_ops", []) or []]
+    ordered = _sequential_order(spec_module, rules)
+    if ordered is None:
+        ordered = rules
+        sequential = False
+    else:
+        sequential = True
 
-    transitions: Dict[str, str] = {}
-    for reg, entries in writes.items():
-        expr = f"(read {reg})"
-        for cond, e in reversed(entries):
-            expr = f"(ite {cond} {e} {expr})"
-        transitions[reg] = expr
+    writes: Dict[str, List[Tuple[str, str]]] = {}
+    if sequential:
+        reg_names = {getattr(r, "state_name", None) for r in getattr(spec_module, "state_ops", []) or []}
+        reg_names = {n for n in reg_names if n}
+        for action in getattr(spec_module, "state_ops", []) or []:
+            reg_names.add(getattr(action, "state_name", None))
+        reg_names.discard(None)
+        stage: Dict[str, str] = {reg: f"(read {reg})" for reg in reg_names}
+        read_re = re.compile(r"\(read\s+(\w+)\)")
+        for rule in ordered:
+            cond = getattr(rule, "condition", None) or "true"
+            cond_s = read_re.sub(
+                lambda m: stage.get(m.group(1), m.group(0)), cond)
+            updates: Dict[str, str] = {}
+            for action in getattr(rule, "actions", []) or []:
+                m = re.match(r"\(write\s+(\w+)\s+(.+)\)\s*$", action.strip())
+                if m:
+                    updates[m.group(1)] = read_re.sub(
+                        lambda mm: stage.get(mm.group(1), mm.group(0)),
+                        m.group(2).strip())
+            for reg in stage:
+                stage[reg] = f"(ite {cond_s} {updates.get(reg, stage[reg])} {stage[reg]})"
+        transitions = dict(stage)
+    else:
+        for rule in rules:
+            cond = getattr(rule, "condition", None) or "true"
+            for action in getattr(rule, "actions", []) or []:
+                m = re.match(r"\(write\s+(\w+)\s+(.+)\)\s*$", action.strip())
+                if m:
+                    reg, expr = m.group(1), m.group(2).strip()
+                    writes.setdefault(reg, []).append((cond, expr))
+        transitions = {}
+        for reg, entries in writes.items():
+            expr = f"(read {reg})"
+            for cond, e in reversed(entries):
+                expr = f"(ite {cond} {e} {expr})"
+            transitions[reg] = expr
     return transitions
+
+
+def transition_operand(spec_module, prop_name: str):
+    """The raw transition-kind operand (with `prev` intact), or None."""
+    prop = next((p for p in getattr(spec_module, "property_ops", []) or []
+                 if getattr(p, "prop_name", None) == prop_name), None)
+    if prop is None or getattr(prop, "expression", {}).get("kind") != "transition":
+        return None
+    raw = prop.expression.get("operand")
+    try:
+        return parse_sexpr(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return None
+
+
+def transition_rule_condition(spec_module, prop_name: str):
+    """The scoped rule's condition for a transition property (the induction
+    invariant slot), resolving pre-split parent names to the children's OR."""
+    prop = next((p for p in getattr(spec_module, "property_ops", []) or []
+                 if getattr(p, "prop_name", None) == prop_name), None)
+    if prop is None:
+        return None
+    scoped = prop.expression.get("rule")
+    if not scoped:
+        return None
+    rule = next((r for r in getattr(spec_module, "rule_ops", []) or []
+                 if getattr(r, "rule_name", None) == scoped), None)
+    if rule is not None:
+        cond = getattr(rule, "condition", None)
+        try:
+            return parse_sexpr(cond) if cond and cond != "true" else None
+        except Exception:
+            return None
+    children = [r for r in getattr(spec_module, "rule_ops", []) or []
+                if re.match(rf"^{re.escape(scoped)}_(?:act_)?\d+$",
+                            getattr(r, "rule_name", "") or "")]
+    if not children:
+        return None
+    conds = []
+    for c in children:
+        cond = getattr(c, "condition", None)
+        try:
+            conds.append(parse_sexpr(cond) if cond and cond != "true" else ["const", True])
+        except Exception:
+            continue
+    return conds[0] if len(conds) == 1 else (["or"] + conds)
 
 
 def always_operand(spec_module, prop_name: str) -> Optional[str]:
@@ -88,6 +193,26 @@ def memories_of(spec_module) -> Dict[str, "tuple[int, int]"]:
         if getattr(s, "kind", "") != "memory":
             continue
         dt = getattr(s, "data_type", "") or ""
+        if isinstance(dt, dict):
+            # Structured forms:
+            #   {"type": "memory", "elem": "bits<N>", "depth": D}
+            #   {"elem": "bits<N>", "depth": D}
+            #   {"type": "bits<N>", "depth": D}  (flat form)
+            #   {"type": "bits<N>", "size": D}
+            elem = dt.get("elem") or dt.get("type") or "bits<8>"
+            depth = int(dt.get("depth") or dt.get("size") or 0)
+            em = re.match(r"bits<(\d+)>", str(elem))
+            elem_w = int(em.group(1)) if em else 8
+            addr_w = max(1, (depth - 1).bit_length())
+            mems[getattr(s, "state_name", "")] = (elem_w, addr_w)
+            continue
+        sibling_depth = getattr(s, "depth", None)
+        if isinstance(dt, str) and sibling_depth is not None and dt.startswith("bits<"):
+            em = re.match(r"bits<(\d+)>", dt)
+            elem_w = int(em.group(1)) if em else 8
+            addr_w = max(1, (int(sibling_depth) - 1).bit_length())
+            mems[getattr(s, "state_name", "")] = (elem_w, addr_w)
+            continue
         m = re.match(r"memory\(bits<(\d+)>,\s*(\d+)\)", dt)
         if m:
             elem_w = int(m.group(1))

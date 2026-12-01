@@ -333,13 +333,98 @@ install_rocq_mcp() {
             log_error "pip install -e failed. Please install rocq-mcp manually."
         }
     fi
+    if ! command -v pet &>/dev/null; then
+        # The interactive tools (rocq_start/rocq_check/...) need petanque, the
+        # `pet` binary shipped with coq-lsp.  Without it the client keeps
+        # using the batch-coqc fallback, which the skeleton already closes
+        # every measured property through.
+        log_warning "petanque (`pet`, from coq-lsp) not found; rocq interactive tools will be unavailable. Install with: opam install coq-lsp"
+    fi
 
     log_success "rocq‑mcp installed successfully."
     safe_smoke_test "coqc --version" coqc --version
 }
 
+install_acl2_from_source() {
+    # Source-build fallback: ACL2 needs a Common Lisp (SBCL or CCL).  Bootstrap
+    # with SBCL when available; the build installs `saved_acl2` into
+    # third_party/acl2/bin/acl2, which run.sh/verify pick up via PATH hints.
+    local ACL2_DIR="$SCRIPT_DIR/third_party/acl2"
+    if command -v acl2 &>/dev/null; then
+        return 0
+    fi
+    if ! command -v sbcl &>/dev/null; then
+        log_warning "No SBCL found for the ACL2 source build. Install SBCL (or ACL2) manually."
+        echo "  ACL2 installation instructions: https://www.cs.utexas.edu/users/moore/acl2/"
+        return 0
+    fi
+    if ! command -v git &>/dev/null; then
+        log_warning "No git found for the ACL2 source build. Install ACL2 manually."
+        return 0
+    fi
+
+    log_info "Building ACL2 from source with SBCL (this can take 30+ minutes)..."
+    if [[ ! -d "$ACL2_DIR/.git" ]]; then
+        rm -rf "$ACL2_DIR"
+        if ! git clone --depth 1 https://github.com/acl2/acl2.git "$ACL2_DIR"; then
+            log_warning "ACL2 clone failed; trying the codeload tarball transport."
+            local TARBALL="/tmp/acl2-src.tar.gz"
+            if curl -sSL --max-time 600 -o "$TARBALL" \
+                https://codeload.github.com/acl2/acl2/tar.gz/refs/heads/master \
+                && mkdir -p "$ACL2_DIR" \
+                && tar xzf "$TARBALL" -C "$ACL2_DIR" --strip-components=1; then
+                log_success "ACL2 source fetched via the codeload tarball."
+            else
+                log_warning "ACL2 tarball fetch failed. Install ACL2 manually."
+                return 0
+            fi
+        fi
+    fi
+    local make_bin
+    make_bin="$(command -v gmake || command -v make)"
+    local saved
+    if (cd "$ACL2_DIR" && "$make_bin" LISP=sbcl -j4); then
+        saved="$(cd "$ACL2_DIR" && ls saved_acl2 2>/dev/null || true)"
+        if [[ -n "$saved" ]]; then
+            mkdir -p "$SCRIPT_DIR/third_party/bin"
+            ln -sf "$ACL2_DIR/saved_acl2" "$SCRIPT_DIR/third_party/bin/acl2"
+            log_success "ACL2 built from source; linked at third_party/bin/acl2."
+            # Modern ACL2 ships the community books in-repo (books/); older
+            # builds need the separate community-books clone.  Either way the
+            # book-dependent unit tests need arithmetic-5 to run instead of
+            # skip.
+            if [[ -d "$ACL2_DIR/books/arithmetic-5" ]]; then
+                log_success "ACL2 community books present in-repo."
+                return 0
+            fi
+            local BOOKS_DIR="$SCRIPT_DIR/third_party/acl2-books"
+            if [[ ! -d "$BOOKS_DIR/arithmetic-5" ]]; then
+                log_info "Fetching the ACL2 community books..."
+                rm -rf "$BOOKS_DIR"
+                if ! git clone --depth 1 https://github.com/acl2/community-books.git "$BOOKS_DIR"; then
+                    log_warning "Community-books clone failed; ACL2 book-dependent tests will skip."
+                else
+                    log_success "ACL2 community books fetched at third_party/acl2-books."
+                fi
+            fi
+            return 0
+        fi
+    fi
+    log_warning "ACL2 source build failed. Install ACL2 manually."
+    return 0
+}
+
 install_acl2_binary() {
     if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+
+    # Prebuilt-binary fallback: a prior source build linked at
+    # third_party/bin/acl2 is used as-is (no network, no 30-minute rebuild).
+    local PREBUILT="$SCRIPT_DIR/third_party/bin/acl2"
+    if [[ -x "$PREBUILT" ]]; then
+        log_success "Using prebuilt ACL2 at third_party/bin/acl2 (skipping the source build)."
+        safe_smoke_test "ACL2 startup" bash -c "echo ':q' | $PREBUILT"
         return 0
     fi
 
@@ -361,13 +446,14 @@ install_acl2_binary() {
     elif command -v brew &>/dev/null; then
         log_info "Detected Homebrew. Installing ACL2..."
         if ! brew install acl2; then
-            log_warning "brew install acl2 failed. Please install manually."
+            log_warning "brew install acl2 failed; falling back to the SBCL source build."
+            install_acl2_from_source
             return 0
         fi
         log_success "ACL2 installed via Homebrew."
     else
-        log_warning "Could not detect a package manager. ACL2 must be installed manually."
-        echo "  ACL2 installation instructions: https://www.cs.utexas.edu/users/moore/acl2/"
+        log_warning "No package manager available for ACL2; trying an SBCL source build."
+        install_acl2_from_source
         return 0
     fi
 
@@ -506,6 +592,81 @@ check_koika_environment() {
     echo "  Then rerun this installer with:  ./install.sh --install-koika-switch"
     echo ""
     return 1
+}
+
+install_iverilog() {
+    if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+
+    if command -v iverilog &>/dev/null && command -v vvp &>/dev/null; then
+        log_info "iverilog/vvp already installed."
+        return 0
+    fi
+
+    local VENV="${VENV_DIR:-$SCRIPT_DIR/.venv}"
+
+    if command -v apt-get &>/dev/null; then
+        log_info "Installing iverilog via apt..."
+        safe_apt_update || true
+        if sudo apt-get install -y iverilog; then
+            log_success "iverilog installed via apt."
+            return 0
+        fi
+        log_warning "apt install iverilog failed; trying the source build."
+    elif command -v brew &>/dev/null; then
+        log_info "Installing iverilog via Homebrew..."
+        if brew install icarus-verilog; then
+            log_success "iverilog installed via Homebrew."
+            return 0
+        fi
+        log_warning "brew install icarus-verilog failed; trying the source build."
+    fi
+
+    # Source build (the path exercised in this project's environment):
+    # GNU m4 -> autoconf -> bison -> Icarus Verilog, all venv-prefixed so no
+    # system-wide writes are needed (Apple's bison 2.3 cannot parse iverilog's
+    # grammar and Apple's m4 is too old for autoconf).
+    log_info "Building iverilog from source into the venv (this can take a few minutes)..."
+    local TMPB="$SCRIPT_DIR/third_party/.iverilog-build"
+    rm -rf "$TMPB" && mkdir -p "$TMPB"
+
+    _iverilog_fetch() {  # name, url
+        local name="$1" url="$2"
+        if [[ ! -x "$VENV/bin/$name" && ! -d "$TMPB/$name" ]]; then
+            curl -sSL --retry 2 --retry-delay 15 --max-time 600 -o "$TMPB/$name.tar.gz" "$url" \
+                || { log_warning "Could not fetch $name ($url)."; return 1; }
+            mkdir -p "$TMPB/$name" && tar xzf "$TMPB/$name.tar.gz" -C "$TMPB/$name" --strip-components=1
+            rm -f "$TMPB/$name.tar.gz"
+        fi
+        return 0
+    }
+
+    if [[ ! -x "$VENV/bin/m4" ]]; then
+        _iverilog_fetch m4 https://ftp.gnu.org/gnu/m4/m4-1.4.19.tar.gz && \
+            (cd "$TMPB/m4" && ./configure --prefix="$VENV" >/dev/null 2>&1 && make -j4 >/dev/null 2>&1 && make install >/dev/null 2>&1) \
+            || log_warning "GNU m4 build failed; iverilog source build aborted."
+    fi
+    if [[ ! -x "$VENV/bin/autoconf" && -x "$VENV/bin/m4" ]]; then
+        _iverilog_fetch autoconf https://ftp.gnu.org/gnu/autoconf/autoconf-2.72.tar.gz && \
+            (cd "$TMPB/autoconf" && PATH="$VENV/bin:$PATH" ./configure --prefix="$VENV" >/dev/null 2>&1 && make >/dev/null 2>&1 && make install >/dev/null 2>&1) \
+            || log_warning "autoconf build failed; iverilog source build aborted."
+    fi
+    if [[ ! -x "$VENV/bin/bison" ]]; then
+        _iverilog_fetch bison https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.gz && \
+            (cd "$TMPB/bison" && ./configure --prefix="$VENV" >/dev/null 2>&1 && make -j4 >/dev/null 2>&1 && make install >/dev/null 2>&1) \
+            || log_warning "GNU bison build failed; iverilog source build aborted."
+    fi
+
+    if [[ -x "$VENV/bin/bison" && -x "$VENV/bin/autoconf" ]]; then
+        _iverilog_fetch iverilog https://codeload.github.com/steveicarus/iverilog/tar.gz/refs/tags/v12_0 && \
+            (cd "$TMPB/iverilog" && PATH="$VENV/bin:$PATH" sh autoconf.sh >/dev/null 2>&1 && \
+             ./configure --prefix="$VENV" >/dev/null 2>&1 && make -j4 >/dev/null 2>&1 && make install >/dev/null 2>&1) && \
+            log_success "iverilog 12.0 built into the venv." || \
+            log_warning "iverilog source build failed; the RTL-candidate tests will skip."
+    else
+        log_warning "Prerequisite tools unavailable; the RTL-candidate tests will skip."
+    fi
 }
 
 install_koika() {
@@ -906,6 +1067,7 @@ verify_imports
 install_acl2_binary
 install_acl2_mcp
 install_rocq_mcp
+install_iverilog
 install_koika
 install_symbiyosys
 

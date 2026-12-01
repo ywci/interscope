@@ -6,6 +6,8 @@
 
 import asyncio
 import json
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -368,6 +370,100 @@ class ACL2Client:
             return False
         error_indicators = ["Error:", "ACL2 Error", "***"]
         return any(ind in output for ind in error_indicators)
+
+
+
+import glob
+import os
+
+
+def _acl2_books_candidates() -> List[str]:
+    """All candidate books directories (project-relative source builds first,
+    then packaged layouts), each verified to contain arithmetic-5."""
+    candidates = []
+    env_p = os.environ.get("ACL2_SYSTEM_BOOKS")
+    if env_p:
+        candidates.append(env_p)
+    try:
+        from isir.utils.config_loader import get_project_root
+        root = get_project_root()
+        candidates.append(str(root / "third_party" / "acl2" / "books"))
+        candidates.append(str(root / "third_party" / "acl2-books"))
+    except Exception:
+        pass
+    for root in ("/opt/homebrew/Cellar/acl2", "/usr/local/Cellar/acl2"):
+        candidates.extend(sorted(glob.glob(f"{root}/*/libexec/books")))
+    out = []
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_dir() and (p / "arithmetic-5").is_dir() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _probe_books(path: str, timeout: int = 180) -> bool:
+    """True when arithmetic-5 actually loads with this books directory."""
+    acl2 = shutil.which("acl2")
+    if not acl2:
+        return False
+    driver = '(in-package "ACL2")\n(include-book "arithmetic-5/top" :dir :system)\n:q\n'
+    env = dict(os.environ)
+    env["ACL2_SYSTEM_BOOKS"] = path
+    try:
+        out = subprocess.run([acl2], input=driver, capture_output=True, text=True,
+                             timeout=timeout, env=env)
+        return "FAILED" not in (out.stdout + out.stderr)
+    except Exception:
+        return False
+
+
+def acl2_loadable_books_path() -> Optional[str]:
+    """The first candidate books directory whose arithmetic-5 actually loads."""
+    for cand in _acl2_books_candidates():
+        if _probe_books(cand):
+            return cand
+    return None
+
+
+def acl2_books_path() -> Optional[str]:
+    """Locate the ACL2 community books directory (arithmetic-5 etc.), if any.
+
+    Homebrew installs ACL2 under ``libexec`` with the books inside it, which
+    ACL2 does not discover on its own; other installs point there via
+    ``ACL2_SYSTEM_BOOKS``.  Prefers a directory whose books actually load
+    (packaged builds can ship uncertifiable books).
+    """
+    return acl2_loadable_books_path() or (None if not _acl2_books_candidates()
+                                          else _acl2_books_candidates()[0])
+
+
+def acl2_env() -> Dict[str, str]:
+    """Subprocess environment that makes the ACL2 books discoverable."""
+    env = dict(os.environ)
+    if not env.get("ACL2_SYSTEM_BOOKS"):
+        books = acl2_books_path()
+        if books:
+            env["ACL2_SYSTEM_BOOKS"] = books
+    return env
+
+
+
+
+_acl2_books_load_cache: Optional[bool] = None
+
+
+def acl2_books_loadable() -> bool:
+    """True when the ACL2 community books actually load in this environment.
+
+    Cached: probes the candidate books directories until one loads
+    ``(include-book "arithmetic-5/top" :dir :system)``.  Some packaged builds
+    (e.g. Homebrew acl2 8.7 under recent SBCL) ship books that fail to load —
+    tests that depend on them should skip rather than fail.
+    """
+    global _acl2_books_load_cache
+    if _acl2_books_load_cache is None:
+        _acl2_books_load_cache = acl2_loadable_books_path() is not None
+    return _acl2_books_load_cache
 
 
 def get_acl2_client_from_config(

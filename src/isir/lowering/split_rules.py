@@ -79,6 +79,7 @@ def _copy_module_structure(mod: SpecModule) -> SpecModule:
     return SpecModule(
         name=mod.name,
         version=mod.version,
+        source_name=mod.source_name,
         parameters=dict(mod.parameters),
         clocks=list(mod.clocks),
         resets=list(mod.resets),
@@ -92,6 +93,9 @@ def _copy_module_structure(mod: SpecModule) -> SpecModule:
         property_ops=list(mod.property_ops),
         directive_ops=list(mod.directive_ops),
         schedule_op=copy.deepcopy(mod.schedule_op) if mod.schedule_op else None,
+        functions=list(mod.functions),
+        axioms=list(mod.axioms),
+        invariants=list(mod.invariants),
         proof_obligations=list(mod.proof_obligations),
         metadata=dict(mod.metadata)
 )
@@ -211,7 +215,7 @@ def _try_split_rule(rule: SpecRuleOp) -> Optional[List[SpecRuleOp]]:
             condition=combined_cond,
             actions=new_actions,
             priority=rule.priority,
-            rule_attributes=list(rule.rule_attributes)
+            rule_attributes=list(rule.rule_attributes) + [f"parent:{rule.rule_name}"]
 )
         new_rules.append(new_rule)
 
@@ -232,7 +236,7 @@ def _try_split_rule(rule: SpecRuleOp) -> Optional[List[SpecRuleOp]]:
             condition=combined_cond,
             actions=new_actions,
             priority=rule.priority,
-            rule_attributes=list(rule.rule_attributes)
+            rule_attributes=list(rule.rule_attributes) + [f"parent:{rule.rule_name}"]
 )
         new_rules.append(new_rule)
 

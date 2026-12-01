@@ -922,16 +922,15 @@ def test_prelude_coherence_tools():
     assert "Hint Unfold has_line : core." in text
 
 
-def test_negative_literal_in_statement_raises():
-    """Negative literals in axiom/property statements must fail fast with
-    guidance instead of emitting invalid Coq (`Cannot interpret this number`)."""
-    from isir.utils.expr import ExprError
-    import pytest as _pytest
-    with _pytest.raises(ExprError, match="Negative literal -32768"):
-        isir_to_koika._expr_to_coq(
-            ["ge", ["exp", "v"], -32768], {}, {}, [],
-            as_prop=True, function_types={"exp": "nat"},
-        )
+def test_negative_literal_without_width_emits_sub_zero():
+    """A width-less context can carry no two's-complement mask, so the literal
+    lowers to the nat model's canonical `(sub 0 k)` instead of hard-failing."""
+    out = isir_to_koika._expr_to_coq(
+        ["ge", ["exp", "v"], -32768], {}, {}, [],
+        as_prop=True, function_types={"exp": "nat"},
+    )
+    # `(sub 0 32768)` renders in the DSL's infix form `(0 - 32768)`.
+    assert "(0 - 32768)" in out
 
 
 def test_negative_literal_normalized_with_function_width():
@@ -951,3 +950,89 @@ def test_negative_literal_in_arithmetic_normalized():
         as_prop=False, widths={"x": 8},
     )
     assert out == "((((x s) + 255) mod 256))"
+
+
+def test_function_param_read_and_negative_literal_in_statement():
+    """`(ge (fn v) -32768)` lowers: the function body's `(read x)` resolves to
+    the parameter (Definition emitted), and the negative literal normalises to
+    the function's two's-complement width."""
+    from isir.dialects import isir
+    from isir.lowering.isir_to_koika import convert
+    mod = isir.SpecModule(name="neglit_fn")
+    mod.inputs.append(isir.Interface(name="v", direction="input", data_type="bits<16>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="acc", kind="register",
+                                          data_type="bits<16>", initial=0))
+    mod.functions.append({"name": "fn",
+                          "params": [{"name": "x", "type": "bits<16>"}],
+                          "return": "bits<16>",
+                          "body": "(add (read x) 1)",
+                          "recursive": False, "measure": None})
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="step", condition="true",
+                                        actions=["(write acc (fn v))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="fn_ge_bound", kind="safety",
+        expression={"kind": "always", "operand": "(ge (fn v) -32768)"}))
+    mod.proof_obligations.append(
+        {"property": "fn_ge_bound", "engine": "theorem_proving", "backend": "koika"})
+    out = convert(mod)
+    text = out.coq_source if hasattr(out, "coq_source") else str(out)
+    assert "Definition fn (x : nat) : nat" in text
+    assert "fn_ge_bound_proved : forall (s : state) (inputs : inputs)," in text
+    assert "((fn (v inputs)) >= 32768)" in text
+
+
+def test_split_parent_scoped_transition_property_resolves():
+    """A transition property scoped to a pre-split parent rule name survives
+    the rule-splitting pass: the theorem is emitted with the disjunction over
+    the split children's conditions (and no `unknown rule` skip)."""
+    from isir.dialects import isir
+    from isir.lowering.split_rules import split_rules
+    from isir.lowering import isir_to_koika
+    mod = isir.SpecModule(name="systolic")
+    mod.state_ops.append(isir.SpecStateOp(state_name="p", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="run_step", condition="true", rule_attributes=["split"],
+        actions=["(write p (ite (eq (read p) 0) 1 (add (read p) 1)))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="p_step", kind="transition",
+        expression={"kind": "transition", "rule": "run_step",
+                    "operand": "(gt (read p) (prev p))"}))
+    mod.proof_obligations.append({
+        "property": "p_step", "engine": "theorem_proving", "backend": "koika"})
+    split = split_rules(mod)
+    km = isir_to_koika.convert(split)
+    code = km.to_coq_code() if hasattr(km, "to_coq_code") else str(km)
+    assert "Theorem p_step_proved" in code, code[-800:]
+    assert "step s inputs s'" in code and "-> step s inputs s' ->" in code
+    assert "scoped to unknown rule" not in code
+
+
+def test_split_parent_scoping_survives_act_naming():
+    """The parent alias also resolves children named `{parent}_act_{idx}`
+    (GateCraft-style split names) even without the `parent:` tag."""
+    from isir.dialects import isir
+    from isir.lowering.split_rules import split_rules
+    from isir.lowering import isir_to_koika
+    mod = isir.SpecModule(name="systolic2")
+    mod.state_ops.append(isir.SpecStateOp(state_name="p", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="run_step", condition="true", rule_attributes=["split"],
+        actions=["(ite (eq (read p) 0) (write p 1) (write p (add (read p) 1)))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="p_step", kind="transition",
+        expression={"kind": "transition", "rule": "run_step",
+                    "operand": "(gt (read p) (prev p))"}))
+    mod.proof_obligations.append({
+        "property": "p_step", "engine": "theorem_proving", "backend": "koika"})
+    split = split_rules(mod)
+    # Rename to the GateCraft scheme and drop the tags to exercise the regex
+    # fallback path.
+    for i, r in enumerate(split.rule_ops):
+        r.rule_name = f"run_step_act_{i}"
+        r.rule_attributes = [a for a in (r.rule_attributes or []) if not a.startswith("parent:")]
+    km = isir_to_koika.convert(split)
+    code = km.to_coq_code() if hasattr(km, "to_coq_code") else str(km)
+    assert "Theorem p_step_proved" in code, code[-800:]
+    assert "/\\" in code.split("Theorem p_step_proved", 1)[1].split("Admitted", 1)[0]

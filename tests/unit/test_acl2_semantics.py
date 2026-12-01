@@ -6,6 +6,15 @@
 
 import shutil
 import pytest
+
+@pytest.fixture(autouse=True)
+def _require_acl2_books():
+    """Skip when the ACL2 community books cannot load (e.g. broken packaged
+    builds), rather than failing on the include-book error."""
+    from isir.backends.acl2_client import acl2_books_loadable
+    if not acl2_books_loadable():
+        pytest.skip("ACL2 community books (arithmetic-5) cannot load in this environment")
+
 import subprocess
 from pathlib import Path
 from isir.utils.expr import eval_expr, parse_sexpr

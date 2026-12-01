@@ -107,9 +107,21 @@ def _subst_sexpr(node, subst):
     return node
 
 
+def _nfix_names(expr_str: str, names) -> str:
+    """Wrap every bare occurrence of `names` in `(nfix …)` so untyped defun
+    formals satisfy the measure conjectures."""
+    out = expr_str
+    for nm in names:
+        out = re.sub(r"\b" + re.escape(nm) + r"\b", f"(nfix {nm})", out)
+    return out
+
+
 def _rewrite_recursive_calls(expr: Any, fname: str, fuel_term: str) -> Any:
-    """Rewrite self-calls `(fname args...)` into `(fname fuel_term args...)`
-    for a fuel-based ACL2 defun (structural recursion on fuel)."""
+    """Rewrite INTERNAL self-calls `(fname args...)` into
+    `(fname fuel_term args...)` so the defun recursion is structural on the
+    fuel (trivially provable).  External calls from properties get the
+    measure-substituted SUFFICIENT fuel in the expression branch instead.
+    """
     if isinstance(expr, list):
         if len(expr) > 0 and expr[0] == fname:
             return [fname, fuel_term] + expr[1:]
@@ -366,21 +378,31 @@ def _expr_to_acl2(expr: Any,
         return f"(equal {cur} {prv})"
 
     else:
-        # Unknown operator: treat as a user function call (bodyless function,
-        # e.g. partial_spec).  Defined functions are inlined before lowering.
+        # Declared function application.  Defined functions are inlined before
+        # lowering, so any head reaching this branch must be a declared
+        # (bodyless/blackbox) function — fail loud otherwise.
+        if not function_info or op not in function_info:
+            raise ExprError(f"Unknown operator '{op}' — not a declared function")
+        effect = function_info[op] if isinstance(function_info, dict) else "pure"
         acl2_args = [_expr_to_acl2(a, state_indices, memory_names, inputs, widths, state_types, input_types, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var) for a in args]
-        if function_info and op in function_info:
-            # Recursive function: fuel-based defun `(op fuel a b ...)`.  Use the
-            # declared measure (with arguments substituted, evaluated as a
-            # natural) as a SUFFICIENT fuel so exact-value properties are sound;
-            # fall back to a free fuel when no measure is declared.
+        if effect == "recursive":
+            # Internal (already-rewritten) calls carry the structural `(1- fuel)`
+            # first argument and must pass through untouched; external calls get
+            # the measure-substituted SUFFICIENT fuel so exact-value properties
+            # are sound (falling back to a free fuel without a declared measure).
+            if acl2_args and acl2_args[0] == "(1- fuel)":
+                return f"({op} {' '.join(acl2_args)})"
             params, measure_expr = _RECURSIVE_MEASURES.get(op, ([], None))
             if measure_expr is not None:
                 sub = {params[i]: args[i] for i in range(min(len(params), len(args)))}
                 fuel = _expr_to_acl2(_subst_sexpr(measure_expr, sub), state_indices, memory_names, inputs, None, None, None, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var)
+                fuel = _nfix_names(fuel, params)
             else:
                 fuel = "fuel"
             return f"({op} {fuel} {' '.join(acl2_args)})"
+        if effect == "stateful":
+            # R10 state-passing convention: (f args st) => (mv st' value).
+            return f"(mv-nth 1 ({op} {' '.join(acl2_args)} {state_var}))"
         return f"({op} {' '.join(acl2_args)})"
 
 
@@ -437,6 +459,12 @@ def _action_to_acl2_update(action_str: str,
         return f"(update-nth {midx} (update-nth {addr_expr} {data_expr} (nth {midx} {mem_var})) {mem_var})"
 
     else:
+        # Bare function application in action position: a stateful declaration
+        # threads the state ((f args st) => (mv st' value)); the action's effect
+        # on the state is the returned st'.
+        if isinstance(op, str) and function_info is not None and op in function_info                 and isinstance(function_info, dict) and function_info[op] == "stateful":
+            acl2_args = [_expr_to_acl2(a, state_indices, memory_names, inputs, widths, state_types, input_types, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var) for a in args]
+            return f"(mv-nth 0 ({op} {' '.join(acl2_args)} {state_var}))"
         return _expr_to_acl2(action, state_indices, memory_names, inputs, widths, state_types, input_types, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var)
 
 
@@ -534,6 +562,19 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
     recursive_names: Set[str] = {
         f.get("name") for f in functions if f.get("body") is not None and f.get("recursive") and f.get("name")
     }
+    # Every declared function name -> effect ("recursive" | "stateful" | "pure").
+    # The expression/action lowering fails loud on heads outside this table.
+    declared_functions: Dict[str, str] = {}
+    for f in functions:
+        fname = f.get("name")
+        if not fname:
+            continue
+        if f.get("body") is not None and f.get("recursive"):
+            declared_functions[fname] = "recursive"
+        elif f.get("effect") == "stateful":
+            declared_functions[fname] = "stateful"
+        else:
+            declared_functions[fname] = "pure"
     global _RECURSIVE_MEASURES
     _RECURSIVE_MEASURES = {}
     for f in functions:
@@ -566,21 +607,21 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 cond_acl2 = "t"
                 if rule.condition:
                     try:
-                        cond_acl2 = _expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+                        cond_acl2 = _expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
                     except ExprError as e:
                         logger.warning(f"Rule '{rule.rule_name}' condition error: {e}")
                 update = acc
                 for action_str in reversed(rule.actions):
                     try:
                         act = parse_sexpr(action_str)
-                        if isinstance(act, list) and act and act[0] == "write" and len(act) == 3 and act[1] in state_indices:
+                        if isinstance(act, list) and act and act[0] == "write" and len(act) == 3 and isinstance(act[1], str) and act[1] in state_indices:
                             idx = state_indices[act[1]]
-                            val = _expr_to_acl2(parse_sexpr(_unfold(act[2])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="(car acc0)", function_info=recursive_names, mem_var="(cdr acc0)")
+                            val = _expr_to_acl2(parse_sexpr(_unfold(act[2])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="(car acc0)", function_info=declared_functions, mem_var="(cdr acc0)")
                             update = f"(cons (update-nth {idx} {val} (car {acc})) (cdr {acc}))"
-                        elif isinstance(act, list) and act and act[0] == "mem_write" and len(act) == 4 and act[1] in memory_names:
+                        elif isinstance(act, list) and act and act[0] == "mem_write" and len(act) == 4 and isinstance(act[1], str) and act[1] in memory_names:
                             midx = memory_names.index(act[1])
-                            addr = _expr_to_acl2(parse_sexpr(_unfold(act[2])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="(car acc0)", function_info=recursive_names, mem_var="(cdr acc0)")
-                            data = _expr_to_acl2(parse_sexpr(_unfold(act[3])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="(car acc0)", function_info=recursive_names, mem_var="(cdr acc0)")
+                            addr = _expr_to_acl2(parse_sexpr(_unfold(act[2])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="(car acc0)", function_info=declared_functions, mem_var="(cdr acc0)")
+                            data = _expr_to_acl2(parse_sexpr(_unfold(act[3])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="(car acc0)", function_info=declared_functions, mem_var="(cdr acc0)")
                             update = f"(cons (car {acc}) (update-nth {midx} (update-nth {addr} {data} (nth {midx} (cdr {acc}))) (cdr {acc})))"
                     except ExprError as e:
                         logger.warning(f"Rule '{rule.rule_name}' action error: {e}")
@@ -596,17 +637,17 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 cond_acl2 = "t"
                 if rule.condition:
                     try:
-                        cond_acl2 = _expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+                        cond_acl2 = _expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
                     except ExprError as e:
                         logger.warning(f"Rule '{rule.rule_name}' condition error: {e}")
                 update = acc
                 for action_str in reversed(rule.actions):
                     try:
                         act = parse_sexpr(action_str)
-                        if isinstance(act, list) and act and act[0] == "write" and len(act) == 3:
+                        if isinstance(act, list) and act and act[0] == "write" and len(act) == 3 and isinstance(act[1], str):
                             if act[1] in state_indices:
                                 idx = state_indices[act[1]]
-                                val = _expr_to_acl2(parse_sexpr(_unfold(act[2])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="st", function_info=recursive_names)
+                                val = _expr_to_acl2(parse_sexpr(_unfold(act[2])), state_indices, memory_names, input_names, widths, state_types, input_types, state_var="st", function_info=declared_functions)
                                 update = f"(update-nth {idx} {val} {update})"
                     except ExprError as e:
                         logger.warning(f"Rule '{rule.rule_name}' action error: {e}")
@@ -619,7 +660,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
         for rule in sorted_rules:
             if rule.condition:
                 try:
-                    cond_acl2 = _expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+                    cond_acl2 = _expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
                 except ExprError as e:
                     logger.warning(f"Rule '{rule.rule_name}' condition parse error: {e}. Skipping.")
                     continue
@@ -632,7 +673,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
             state_update = "st"
             for action_str in reversed(rule.actions):
                 try:
-                    update_term = _action_to_acl2_update(_unfold(action_str), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+                    update_term = _action_to_acl2_update(_unfold(action_str), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
                     if update_term.endswith(" st)"):
                         prefix = update_term[:-4]
                         state_update = f"{prefix} {state_update})"
@@ -696,14 +737,32 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 if nm:
                     local_widths[nm] = _width_of_type(pp.get("type", "bits<1>"))
                     local_types[nm] = pp.get("type", "bits<1>")
-            body_acl2 = _expr_to_acl2(rewritten, state_indices, memory_names, input_names, local_widths, local_types, input_types, state_var="st", local_names=set(pnames))
+            body_acl2 = _expr_to_acl2(rewritten, state_indices, memory_names, input_names, local_widths, local_types, input_types, state_var="st", function_info=declared_functions, local_names=set(pnames))
         except ExprError as e:
             logger.warning(f"Could not lower recursive function '{fname}': {e}")
             continue
+        measure_decl = ""
+        measure_raw = f.get("measure")
+        if measure_raw:
+            try:
+                measure_parsed = parse_sexpr(measure_raw) if isinstance(measure_raw, str) else measure_raw
+                # Render the measure over the PARAMETER names (the defun's
+                # formals): ACL2 proves the descent on this measure, while the
+                # fuel argument is just a sufficient bound passed by callers.
+                measure_acl2 = _expr_to_acl2(
+                    measure_parsed, state_indices, memory_names, input_names,
+                    local_widths, local_types, input_types, state_var="st",
+                    function_info=declared_functions, local_names=set(pnames))
+                # The recursion is structural on the fuel argument, so the
+                # measure is the fuel itself; the declared measure expression
+                # is only used at external call sites (sufficient fuel).
+                measure_decl = "(declare (xargs :measure (nfix fuel)))\n"
+            except ExprError as e:
+                logger.warning(f"Could not lower measure for '{fname}': {e}")
         defuns.append(acl2.ACL2DefunOp(
             func_name=fname,
             args=["fuel"] + pnames,
-            body=f"(if (zp fuel) {zero}\n    {body_acl2})"
+            body=f"{measure_decl}(if (zp fuel) {zero}\n    {body_acl2})"
 ))
 
     # 3b. n-cycle step (clocked trace model for temporal properties).
@@ -752,16 +811,16 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
         for assume in prop_op.assumes:
             try:
                 assume_parsed = parse_sexpr(_unfold(assume))
-                assumes_acl2.append(_expr_to_acl2(assume_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names))
+                assumes_acl2.append(_expr_to_acl2(assume_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions))
             except ExprError:
                 pass
 
         try:
             if expr_kind == "combinational":
                 # functional identity: (equal impl reference)
-                impl = _expr_to_acl2(parse_sexpr(_unfold(operand)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+                impl = _expr_to_acl2(parse_sexpr(_unfold(operand)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
                 ref = prop_op.expression.get("reference", None)
-                ref_acl2 = _expr_to_acl2(parse_sexpr(_unfold(ref)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names) if (ref is not None and ref != "") else "t"
+                ref_acl2 = _expr_to_acl2(parse_sexpr(_unfold(ref)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions) if (ref is not None and ref != "") else "t"
                 # Inputs are bounded to their bit width (matches the reference).
                 for inp in spec_module.inputs:
                     w = widths.get(inp.name)
@@ -777,12 +836,12 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 # step function's result).
                 t_parsed = _strip_prev(parse_sexpr(_unfold(operand)))
                 post_state = f"({spec_module.name}_step st {' '.join(input_names)}{' mem' if memory_names else ''})"
-                prop_acl2 = _expr_to_acl2(t_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, state_var=post_state, function_info=recursive_names)
+                prop_acl2 = _expr_to_acl2(t_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, state_var=post_state, function_info=declared_functions)
                 rule_name = prop_op.expression.get("rule")
                 rule = next((r for r in spec_module.rule_ops if r.rule_name == rule_name), None)
                 if rule is not None and rule.condition:
                     try:
-                        assumes_acl2.append(_expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names))
+                        assumes_acl2.append(_expr_to_acl2(parse_sexpr(_unfold(rule.condition)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions))
                     except ExprError:
                         pass
             elif expr_kind == "independence":
@@ -801,14 +860,14 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                         input_names.append(xp)
                 operand_parsed = parse_sexpr(_unfold(operand))
                 operand_prime = _subst_sexpr(operand_parsed, primed)
-                impl = _expr_to_acl2(operand_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
-                impl_prime = _expr_to_acl2(operand_prime, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+                impl = _expr_to_acl2(operand_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
+                impl_prime = _expr_to_acl2(operand_prime, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
                 prop_acl2 = f"(equal {impl} {impl_prime})"
             elif expr_kind == "after":
                 # after n: the operand holds at cycle n of the trace.
                 bound = prop_op.expression.get("bound", 0)
                 operand_parsed = parse_sexpr(_unfold(operand))
-                prop_acl2 = _expr_to_acl2(operand_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct=str(bound))
+                prop_acl2 = _expr_to_acl2(operand_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct=str(bound))
             elif expr_kind in ("eventually", "until"):
                 # temporal quantifier: bounded -> recursive defun over n;
                 # unbounded -> defun-sk (exists / exists+forall over the trace).
@@ -816,7 +875,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 if bound is None:
                     if expr_kind == "eventually":
                         op_parsed = parse_sexpr(_unfold(operand))
-                        op_acl2 = _expr_to_acl2(op_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
+                        op_acl2 = _expr_to_acl2(op_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
                         pred_fn = f"{prop_name}_operand"
                         defuns.append(acl2.ACL2DefunOp(func_name=pred_fn, args=["i", "st"] + input_names, body=op_acl2))
                         sk = f"{prop_name}_eventually"
@@ -828,8 +887,8 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                     else:
                         left = prop_op.expression.get("left")
                         right = prop_op.expression.get("right")
-                        phi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(left)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
-                        psi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(right)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
+                        phi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(left)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
+                        psi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(right)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
                         phi_fn = f"{prop_name}_left"
                         psi_fn = f"{prop_name}_right"
                         defuns.append(acl2.ACL2DefunOp(func_name=phi_fn, args=["i", "st"] + input_names, body=phi_acl2))
@@ -848,7 +907,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 else:
                     if expr_kind == "eventually":
                         op_parsed = parse_sexpr(_unfold(operand))
-                        op_acl2 = _expr_to_acl2(op_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="n")
+                        op_acl2 = _expr_to_acl2(op_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="n")
                         fn = f"{prop_name}_eventually"
                         temporal_defuns.append(acl2.ACL2DefunOp(
                             func_name=fn, args=["n", "st"] + input_names,
@@ -858,8 +917,8 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                     else:
                         left = prop_op.expression.get("left")
                         right = prop_op.expression.get("right")
-                        phi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(left)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="n")
-                        psi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(right)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="n")
+                        phi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(left)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="n")
+                        psi_acl2 = _expr_to_acl2(parse_sexpr(_unfold(right)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="n")
                         fn = f"{prop_name}_until"
                         temporal_defuns.append(acl2.ACL2DefunOp(
                             func_name=fn, args=["n", "st"] + input_names,
@@ -874,13 +933,13 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                     operand_parsed = parse_sexpr(_unfold(operand))
                     tr = f"{spec_module.name}_stepn"
                     init = f"{spec_module.name}_init"
-                    prop_acl2 = _expr_to_acl2(operand_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=tr, trace_ct="t", state_var=init)
+                    prop_acl2 = _expr_to_acl2(operand_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=tr, trace_ct="t", state_var=init)
                     # Re-lower the assumes over the same trace state.
                     assumes_acl2 = []
                     for assume in prop_op.assumes:
                         try:
                             assume_parsed = parse_sexpr(_unfold(assume))
-                            assumes_acl2.append(_expr_to_acl2(assume_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=tr, trace_ct="t", state_var=init))
+                            assumes_acl2.append(_expr_to_acl2(assume_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=tr, trace_ct="t", state_var=init))
                         except ExprError:
                             pass
                     assumes_acl2.insert(0, "(natp t)")
@@ -922,7 +981,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
         statement = a.get("statement", "true")
         try:
             stmt_parsed = parse_sexpr(_unfold(statement))
-            stmt_acl2 = _expr_to_acl2(stmt_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+            stmt_acl2 = _expr_to_acl2(stmt_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
         except ExprError as e:
             logger.warning(f"Could not translate axiom '{aname}': {e}")
             continue
@@ -942,7 +1001,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
             inv_parsed = parse_sexpr(_unfold(operand))
             tr = f"{spec_module.name}_stepn"
             init = f"{spec_module.name}_init"
-            inv_acl2 = _expr_to_acl2(inv_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=tr, trace_ct="t", state_var=init)
+            inv_acl2 = _expr_to_acl2(inv_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=tr, trace_ct="t", state_var=init)
         except ExprError as e:
             logger.warning(f"Could not translate invariant '{iname}': {e}")
             continue
@@ -959,7 +1018,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
     global_assumes = []
     for directive in spec_module.directive_ops:
         try:
-            d_acl2 = _expr_to_acl2(parse_sexpr(_unfold(directive.expression)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names)
+            d_acl2 = _expr_to_acl2(parse_sexpr(_unfold(directive.expression)), state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions)
         except ExprError as e:
             logger.warning(f"Could not translate directive '{directive.directive_name}': {e}")
             continue
@@ -987,7 +1046,7 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
             continue
         try:
             cond_parsed = parse_sexpr(_unfold(fcond))
-            cond_acl2 = _expr_to_acl2(cond_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=recursive_names, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
+            cond_acl2 = _expr_to_acl2(cond_parsed, state_indices, memory_names, input_names, widths, state_types, input_types, function_info=declared_functions, trace_stepn=f"{spec_module.name}_stepn", trace_ct="i")
             pred_fn = f"{fname}_cond"
             defuns.append(acl2.ACL2DefunOp(func_name=pred_fn, args=["i", "st"] + input_names, body=cond_acl2))
             ev_fn = f"{fname}_eventually"
@@ -1011,14 +1070,26 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
             continue
         pnames = [pp.get("name") for pp in (f.get("params") or [])]
         args_str = " ".join(pnames)
-        ignore = f"(declare (ignore {' '.join(pnames)}))" if pnames else ""
-        stars = " ".join("*" for _ in pnames)
-        formals = " ".join(pnames)
-        raw_forms.append(
-            "(encapsulate\n"
-            f"  ((({fname} {stars}) => *\n"
-            f"    :formals ({formals})))\n"
-            f"  (local (defun {fname} ({args_str}) {ignore} 0)))"
+        effect = f.get("effect") or "pure"
+        if effect == "stateful":
+            ignore_names = " ".join(pnames + ["st"]) or "st"
+            stars_all = (" ".join("*" for _ in pnames) + " *").strip()
+            formals_all = (" ".join(pnames + ["st"])).strip()
+            raw_forms.append(
+                "(encapsulate\n"
+                f"  ((({fname} {stars_all}) => (mv * *)\n"
+                f"    :formals ({formals_all})))\n"
+                f"  (local (defun {fname} ({args_str} st) (declare (ignore {ignore_names})) (mv st 0))))"
+)
+        else:
+            ignore = f"(declare (ignore {' '.join(pnames)}))" if pnames else ""
+            stars = " ".join("*" for _ in pnames)
+            formals = " ".join(pnames)
+            raw_forms.append(
+                "(encapsulate\n"
+                f"  ((({fname} {stars}) => *\n"
+                f"    :formals ({formals})))\n"
+                f"  (local (defun {fname} ({args_str}) {ignore} 0)))"
 )
 
     defuns.extend(temporal_defuns)

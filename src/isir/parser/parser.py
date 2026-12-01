@@ -173,11 +173,15 @@ def _parse_component(data: Dict[str, Any]) -> ComponentInstance:
 
 def _parse_state(data: Dict[str, Any]) -> State:
     evidence = _parse_evidence_list(data.get("evidence"), default_type="simulation_trace", default_engine="unknown")
+    sibling_depth = data.get("depth")
+    if sibling_depth is None:
+        sibling_depth = data.get("size")
     return State(
         name=_require(data, "name", "state"),
         kind=_require(data, "kind", "state"),
         type=_require(data, "type", "state"),
         initial=data.get("initial"),
+        depth=int(sibling_depth) if sibling_depth is not None else None,
         attributes=data.get("attributes", []),
         evidence=evidence
 )
@@ -185,10 +189,19 @@ def _parse_state(data: Dict[str, Any]) -> State:
 
 def _parse_rule(data: Dict[str, Any]) -> Rule:
     evidence = _parse_evidence_list(data.get("evidence"), default_type="simulation_trace", default_engine="unknown")
+    actions = data.get("action")
+    if actions is None and "actions" in data:
+        # Common singular/plural mix-up: silently ignoring it would hollow the
+        # design (the rule contributes nothing to the generated RTL/MC design).
+        actions = data["actions"]
+        logger.warning(
+            "Rule '%s' declares 'actions' (plural); the schema key is 'action'. "
+            "Accepted as an alias — please rename to 'action'.",
+            data.get("name", "?"))
     return Rule(
         name=_require(data, "name", "rule"),
         condition=data.get("condition"),
-        action=data.get("action", []),
+        action=actions or [],
         priority=data.get("priority"),
         attributes=data.get("attributes", []),
         evidence=evidence
@@ -265,15 +278,22 @@ def _parse_fairness(data: Dict[str, Any]) -> Fairness:
 
 
 def _parse_function(data: Dict[str, Any]) -> Function:
+    # Dual shape: `params`/`return` (ISIR) or R1's `inputs`/`output`/`arity`
+    # (uninterpreted functions carry no direction on their inputs).
     params = []
-    for p in data.get("params", []):
+    for p in data.get("params", data.get("inputs", [])):
         if not isinstance(p, dict) or "name" not in p or "type" not in p:
             raise ISIRParseError("Function params must be mappings with 'name' and 'type'.")
         params.append(FunctionParam(name=p["name"], type=p["type"]))
+    effect = data.get("effect", "pure")
+    if effect not in ("pure", "stateful"):
+        raise ISIRParseError(f"Function effect must be 'pure' or 'stateful', got {effect!r}")
     return Function(
         name=_require(data, "name", "function"),
         params=params,
-        return_type=data.get("return", "bits<1>"),
+        return_type=data.get("return", data.get("output", "bits<1>")),
+        effect=effect,
+        contract=data.get("contract"),
         body=data.get("body"),
         recursive=bool(data.get("recursive", False)),
         measure=data.get("measure")

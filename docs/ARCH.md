@@ -58,6 +58,8 @@ interscope/
 │       ├── verification/              # Verification engines and proof orchestration
 │       │   ├── property_checker.py    # Evaluates temporal properties on abstract traces
 │       │   ├── model_checker.py       # Wrapper for SymbiYosys (sby), returns duration/details
+│       │   ├── mc_smt.py               # Full‑design SMT model checking (the default `sat` route): induction,
+│       │   │                           #   memory‑aware CTI resolution with blocking, auto‑strengthening, sby fallback
 │       │   ├── simulation.py          # High‑level simulation orchestrator; optional coverage, SimulationReport
 │       │   ├── proof/                 # Theorem proving support
 │       │   │   ├── proof.py           # Abstract ProofResult with iterations, duration, backend, metadata
@@ -136,11 +138,16 @@ interscope/
 
 ---
 
-## SAT‑gating
+## SAT‑gating and the SMT model‑checking route
 
-`src/isir/verification/sat_gate/` is an ITP‑driven bounded‑SAT pre‑filter for the
-PERF proof search.  It short‑circuits inductive `always` obligations before the
-expensive LLM/prover call and harvests lemma hints for the rest.
+`src/isir/verification/sat_gate/` hosts two engines: the ITP‑driven bounded‑SAT
+pre‑filter for the PERF proof search (short‑circuiting inductive `always`
+obligations before the expensive LLM/prover call and harvesting lemma hints),
+and the full‑design SMT model‑checking route (`--mc-route sat`, the default)
+built from `smt_encode.py`, `mc_smt.py`, and `cti_probe.py` — QF_ABV/QF_AUFBV
+induction over registers and memories, CTI resolution that blocks spurious
+models until the strengthened step is UNSAT, and a fail‑closed `sby` fallback
+on the reduced design.
 
 - **Query kinds**: `VACUITY`, `FALSIFY_INIT`, `IND_STEP`, `BASE_ENTAIL`.
 - **Encoders**: direct bit‑blast (`bitblast.py`/`compile_dyn.py`), SMT `QF_ABV`
@@ -160,10 +167,3 @@ expensive LLM/prover call and harvests lemma hints for the rest.
   shadow‑first ranker, and bounded array instantiation.
 - **Live hook**: `proof_skill._try_sat_gate` (config `sat_gating_enabled`) plus
   `record_downstream_failure` whitelist and the `HintRouter` hint lifecycle.
-
-**Measured** over the example corpus (76 designs at measurement time): the gate short‑circuits **95** inductive
-obligations, cuts wall time **−50.4%** (6669.7 s → 3307.0 s), and recovers **9**
-examples that the ungated pipeline timed out on.  The D5‑strong axiom‑closure
-status is 87% (55/63 closed proofs depend on an unproved `Axiom`/`Admitted`
-leaf beyond the declared `assume_inputs`), and the break‑even is comfortably
-feasible (required `p·q` ≤ 0.024).

@@ -209,11 +209,16 @@ def _expr_to_coq(expr: Any, state_types: Dict[str, str],
 
     if isinstance(expr, int):
         if expr < 0:
-            raise ExprError(
-                f"Negative literal {expr} cannot be lowered to Coq: the nat proof "
-                "model has no negative numbers. Express the bound over the unsigned "
-                "two's-complement domain (e.g. `2^W - k`) or use `(sub 0 k)`."
-            )
+            # Width-bearing contexts are normalized to their two's-complement
+            # value by the comparison/arithmetic branches before this point.
+            # A width-less context has no mask to compute, so emit the nat
+            # model's canonical negative encoding `(sub 0 k)` instead of
+            # hard-failing (the enclosing arithmetic wraps at the sibling
+            # operand's width, which IS the mask when one exists).
+            logger.debug(
+                "Negative literal %d lowered as (sub 0 %d) (no operand width "
+                "available for a two's-complement mask).", expr, -expr)
+            return f"(sub 0 {-expr})"
         return str(expr)
     if isinstance(expr, str):
         if local_types and expr in local_types:
@@ -278,13 +283,15 @@ def _expr_to_coq(expr: Any, state_types: Dict[str, str],
         if isinstance(a0, int) and a0 < 0:
             w = _known_width_of_expr(a1, widths, local_widths)
             if w is None:
-                raise ExprError(f"Negative literal {a0} cannot be lowered to Coq: no operand width is available. Express it as `2^W - k` or use `(sub 0 k)`.")
-            a0 = (1 << w) + a0
+                a0 = ["sub", 0, -a0]
+            else:
+                a0 = (1 << w) + a0
         if isinstance(a1, int) and a1 < 0:
             w = _known_width_of_expr(a0, widths, local_widths)
             if w is None:
-                raise ExprError(f"Negative literal {a1} cannot be lowered to Coq: no operand width is available. Express it as `2^W - k` or use `(sub 0 k)`.")
-            a1 = (1 << w) + a1
+                a1 = ["sub", 0, -a1]
+            else:
+                a1 = (1 << w) + a1
         a = _expr_to_coq(a0, state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
         b = _expr_to_coq(a1, state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
         if op == 'shl':
@@ -419,19 +426,49 @@ def _expr_to_coq(expr: Any, state_types: Dict[str, str],
         if isinstance(a0, int) and a0 < 0:
             w = _known_width_of_expr(a1, widths, local_widths)
             if w is None:
-                raise ExprError(f"Negative literal {a0} cannot be lowered to Coq: no operand width is available. Express the bound as `2^W - k` or use `(sub 0 k)`.")
-            a0 = (1 << w) + a0
+                a0 = ["sub", 0, -a0]
+            else:
+                a0 = (1 << w) + a0
         if isinstance(a1, int) and a1 < 0:
             w = _known_width_of_expr(a0, widths, local_widths)
             if w is None:
-                raise ExprError(f"Negative literal {a1} cannot be lowered to Coq: no operand width is available. Express the bound as `2^W - k` or use `(sub 0 k)`.")
-            a1 = (1 << w) + a1
+                a1 = ["sub", 0, -a1]
+            else:
+                a1 = (1 << w) + a1
         a = _expr_to_coq(a0, state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
         b = _expr_to_coq(a1, state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
         left_type = _type_of_expr(args[0], state_types, input_types, memory_names, function_types, local_types, prev_state_var)
         right_type = _type_of_expr(args[1], state_types, input_types, memory_names, function_types, local_types, prev_state_var)
         is_bool_cmp = (left_type == "bool" and right_type == "bool")
+        # A DIRECT bool field read compared against a 0/1 literal is a boolean
+        # comparison too; align the literal so Bool.eqb/Nat.eqb never cross the
+        # bool/nat boundary.  (Restricted to direct reads: `_type_of_expr`
+        # mis-infers `ite` expressions, and aligning those breaks nat
+        # arithmetic embedded in comparisons.)
+        left_name = args[0][1] if isinstance(args[0], list) and len(args[0]) == 2 and args[0][0] == "read" else None
+        right_name = args[1][1] if isinstance(args[1], list) and len(args[1]) == 2 and args[1][0] == "read" else None
+        if (not is_bool_cmp and isinstance(args[1], int)
+                and left_name is not None
+                and (state_types.get(left_name) == "bool" or input_types.get(left_name) == "bool")):
+            b = "true" if args[1] else "false"
+            is_bool_cmp = True
+        elif (not is_bool_cmp and isinstance(args[0], int)
+              and right_name is not None
+              and (state_types.get(right_name) == "bool" or input_types.get(right_name) == "bool")):
+            a = "true" if args[0] else "false"
+            is_bool_cmp = True
         if as_prop:
+            # Align DIRECT bool field reads with 0/1 literals: the record types
+            # the field as bool, so the proposition must compare against
+            # true/false.  (Same direct-read restriction as the value form.)
+            left_name = args[0][1] if isinstance(args[0], list) and len(args[0]) == 2 and args[0][0] == "read" else None
+            right_name = args[1][1] if isinstance(args[1], list) and len(args[1]) == 2 and args[1][0] == "read" else None
+            if (isinstance(args[1], int) and left_name is not None
+                    and (state_types.get(left_name) == "bool" or input_types.get(left_name) == "bool")):
+                b = "true" if args[1] else "false"
+            elif (isinstance(args[0], int) and right_name is not None
+                  and (state_types.get(right_name) == "bool" or input_types.get(right_name) == "bool")):
+                a = "true" if args[0] else "false"
             omap = {'eq': '=', 'neq': '<>', 'gt': '>', 'lt': '<',
                     'gte': '>=', 'lte': '<=', 'le': '<=', 'ge': '>='}
             return f"({a} {omap[op]} {b})"
@@ -488,6 +525,9 @@ def _expr_to_coq(expr: Any, state_types: Dict[str, str],
             raise ExprError(f"{op} expects a state name string")
         # `prev` refers to the *old* state; `read` to the (next) state.
         sv = prev_state_var if op == 'prev' else state_var
+        if local_types and name in local_types:
+            # Function parameter (bound by the enclosing Definition/Fixpoint).
+            return name
         if name in state_types:
             base = f"({name} {sv})"
             if state_types[name] == "bool" and as_prop:
@@ -570,21 +610,74 @@ def _process_rule_actions(rule, state_types, input_types, memory_names, state_na
             updates[mem_name] = mem_expr
     return updates
 
-def _mk_state_expr(registers, memories, updates, state_var="s"):
+def _mk_state_expr(registers, memories, updates, state_var="s", state_types=None):
     parts = ["(mkState"]
     for r in registers:
-        parts.append(updates.get(r.state_name, f"({r.state_name} {state_var})"))
+        v = updates.get(r.state_name, f"({r.state_name} {state_var})")
+        if (state_types or {}).get(r.state_name) == "bool":
+            # Bool fields in the record take `true`/`false`; rule updates and
+            # read-through expressions are wrapped so a nat 0/1 never lands in
+            # the bool slot.
+            v = f"(if {v} then true else false)"
+        parts.append(v)
     for mem in memories:
         parts.append(updates.get(mem.state_name, f"({mem.state_name} {state_var})"))
     parts.append(")")
     return " ".join(parts)
+
+def _build_rule_chain(ordered_rules, registers, memories, state_types, input_types, memory_names, state_names, function_types=None, widths=None):
+    """Fold a rule list into (combined_cond, composed_state_expr) with the same
+    guard-folded semantics as `_build_sequential_step` (first rule's condition
+    in the premise; later conditions guard their let-binding in the boolean
+    context)."""
+    if not ordered_rules:
+        return "True", None
+    let_bindings = []
+    current_var = "s"
+    final_expr = None
+    for idx, rule in enumerate(ordered_rules):
+        cond_str = "True"
+        cond_parsed = None
+        if rule.condition:
+            try:
+                cond_parsed = parse_sexpr(rule.condition)
+                cond_str = _expr_to_coq(cond_parsed, state_types, input_types, memory_names, as_prop=True, state_var=current_var, function_types=function_types, widths=widths)
+            except ExprError as e:
+                raise ExprError(f"Rule '{rule.rule_name}' has an invalid condition {rule.condition!r}: {e}") from e
+        updates = _process_rule_actions(rule, state_types, input_types, memory_names, state_names, state_var=current_var, function_types=function_types, widths=widths)
+        state_expr = _mk_state_expr(registers, memories, updates, current_var, state_types)
+        if idx > 0 and cond_parsed is not None:
+            guard_cond = cond_str
+            try:
+                guard_cond = _expr_to_coq(cond_parsed, state_types, input_types, memory_names,
+                    as_prop=False, state_var=current_var, function_types=function_types, widths=widths)
+            except ExprError:
+                guard_cond = cond_str
+            state_expr = f"(if {guard_cond} then {state_expr} else {current_var})"
+        if idx < len(ordered_rules) - 1:
+            let_var = f"s{len(let_bindings)}"
+            let_bindings.append((let_var, state_expr))
+            current_var = let_var
+        else:
+            final_expr = state_expr
+    body = final_expr
+    for var, expr in reversed(let_bindings):
+        body = f"(let {var} := {expr} in {body})"
+    first_cond = "True"
+    if ordered_rules[0].condition:
+        try:
+            first_cond = _expr_to_coq(parse_sexpr(ordered_rules[0].condition), state_types, input_types,
+                memory_names, as_prop=True, state_var="s", function_types=function_types, widths=widths)
+        except ExprError:
+            first_cond = "True"
+    return (first_cond if first_cond != "True" else "True"), body
 
 def _build_sequential_step(ordered_rules, registers, memories, state_types, input_types, memory_names, state_names, function_types=None, widths=None):
     if not ordered_rules:
         return "", []
     let_bindings = []
     current_var = "s"
-    conds = []
+    premise_cond = "True"
     final_expr = None
     rule_ops = []
     for idx, rule in enumerate(ordered_rules):
@@ -598,10 +691,29 @@ def _build_sequential_step(ordered_rules, registers, memories, state_types, inpu
                     f"Rule '{rule.rule_name}' has an invalid condition "
                     f"{rule.condition!r}: {e}"
 ) from e
-        if cond_str != "True":
-            conds.append(cond_str)
+        if idx == 0:
+            # Only the FIRST rule's condition belongs in the constructor
+            # premise (it is rendered over `s`, which is in scope there).
+            # Later conditions reference the intermediate states and must
+            # instead guard their let-binding: apply the rule's updates when
+            # it fires, otherwise keep the previous state.
+            premise_cond = cond_str if cond_str != "True" else "True"
         updates = _process_rule_actions(rule, state_types, input_types, memory_names, state_names, state_var=current_var, function_types=function_types, widths=widths)
-        state_expr = _mk_state_expr(registers, memories, updates, current_var)
+        state_expr = _mk_state_expr(registers, memories, updates, current_var, state_types)
+        if idx > 0:
+            # The IF guard lives in a BOOLEAN context; re-render the condition
+            # with as_prop=False (the propositional form above is only for the
+            # constructor premise).
+            guard_cond = cond_str
+            if rule.condition:
+                try:
+                    guard_cond = _expr_to_coq(
+                        cond_parsed, state_types, input_types, memory_names,
+                        as_prop=False, state_var=current_var,
+                        function_types=function_types, widths=widths)
+                except ExprError:
+                    guard_cond = cond_str
+            state_expr = f"(if {guard_cond} then {state_expr} else {current_var})"
         rule_ops.append(koika.KoikaRuleOp(rule_name=rule.rule_name, condition=cond_str, actions=rule.actions))
         if idx < len(ordered_rules) - 1:
             let_var = f"s{len(let_bindings)}"
@@ -609,7 +721,7 @@ def _build_sequential_step(ordered_rules, registers, memories, state_types, inpu
             current_var = let_var
         else:
             final_expr = state_expr
-    combined_cond = " /\\ ".join(conds) if conds else "True"
+    combined_cond = premise_cond
     body = final_expr
     for var, expr in reversed(let_bindings):
         body = f"(let {var} := {expr} in {body})"
@@ -1012,7 +1124,9 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
     init_vals = []
     for r in registers:
         init_val = r.initial if r.initial is not None else 0
-        if isinstance(init_val, bool):
+        if state_types.get(r.state_name) == "bool":
+            init_val = "true" if init_val in (True, 1, "1", "true") else "false"
+        elif isinstance(init_val, bool):
             init_val = "true" if init_val else "false"
         else:
             init_val = str(init_val)
@@ -1053,6 +1167,21 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
                                                    function_types=function_types, widths=widths)
             step_ctors.append(ctor_str)
             rule_ops.extend(ops)
+            # Per-rule transition scoping must resolve the PRE-split names too:
+            # compose each parent group of split children ({parent}_act_N /
+            # {parent}_N) into one (cond, state) pair, mirroring the chain.
+            groups: Dict[str, List] = {}
+            for rule in spec_module.rule_ops:
+                m = re.match(r"^(.*?)_(?:act_)?\d+$", rule.rule_name)
+                parent = m.group(1) if m else rule.rule_name
+                groups.setdefault(parent, []).append(rule)
+            for parent, rules in groups.items():
+                rules_sorted = sorted(rules, key=lambda r: r.rule_name)
+                cond, state = _build_rule_chain(rules_sorted, registers, memories,
+                                                state_types, input_types, memory_names, state_names,
+                                                function_types=function_types, widths=widths)
+                if state is not None:
+                    rule_info[parent] = (cond, state)
     else:
         for rule in spec_module.rule_ops:
             cond_str = "True"
@@ -1066,7 +1195,7 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
                         f"{rule.condition!r}: {e}"
 ) from e
             updates = _process_rule_actions(rule, state_types, input_types, memory_names, state_names, state_var="s", function_types=function_types, widths=widths)
-            new_state = _mk_state_expr(registers, memories, updates, "s")
+            new_state = _mk_state_expr(registers, memories, updates, "s", state_types)
             ctor_name = f"step_{rule.rule_name}"
             # Input-width bounds are premises of the step, so `reachable` (its
             # closure) carries them into the induction (width-dependent lemmas
@@ -1086,6 +1215,31 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
 )
             rule_ops.append(koika.KoikaRuleOp(rule_name=rule.rule_name, condition=cond_str, actions=rule.actions))
             rule_info[rule.rule_name] = (cond_str, new_state)
+
+    # Parent-rule aliases: the rule-splitting pass renames a monolithic rule
+    # `foo` into children (`foo_0`, `foo_1`, or `foo_act_0` style), tagging
+    # each child with `parent:foo`.  Properties scoped to the pre-split name
+    # must still resolve — to the DISJUNCTION over the children's conditions
+    # (the second tuple slot stays None to mark the multi-child form).
+    # The regex fallbacks cover split outputs produced without the tag.
+    for child in [n for n in rule_info if isinstance(rule_info[n], tuple)]:
+        parent = None
+        child_rule = next((r for r in spec_module.rule_ops if r.rule_name == child), None)
+        if child_rule is not None:
+            for attr in child_rule.rule_attributes or []:
+                if attr.startswith("parent:"):
+                    parent = attr[len("parent:"):]
+        if parent is None:
+            m = re.match(r"^(.*?)_(?:act_)?\d+$", child)
+            parent = m.group(1) if m else None
+        if not parent or parent in rule_info:
+            continue
+        siblings = sorted(n for n in rule_info
+                          if n == child or
+                          (lambda cn: cn.startswith(parent + "_"))(n))
+        if len(siblings) >= 2:
+            conds = " /\\ ".join(f"({rule_info[n][0]})" for n in siblings)
+            rule_info[parent] = (conds, None)
 
     if step_ctors:
         state_defs.append("(* Small‑step semantics *)")
@@ -1159,12 +1313,33 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
                     logger.warning(f"Transition property '{prop_name}' scoped to unknown rule '{scoped_rule}'")
                     continue
                 cond_str, new_state = rule_info[scoped_rule]
-                coq_operand = _expr_to_coq(
-                    operand_parsed, state_types, input_types, memory_names, as_prop=True,
-                    state_var=new_state, function_types=function_types, widths=widths, prev_state_var="s"
+                if new_state is None:
+                    # Split-parent alias: the operand must hold for EVERY one
+                    # of the parent's split children, each rendered over that
+                    # child's own next state (the sound conjunctive form).
+                    child_names = sorted(
+                        n for n in rule_info
+                        if re.match(rf"^{re.escape(scoped_rule)}_(?:act_)?\d+$", n))
+                    parts = []
+                    for child in child_names:
+                        child_cond, child_state = rule_info[child]
+                        child_op = _expr_to_coq(
+                            operand_parsed, state_types, input_types, memory_names,
+                            as_prop=True, state_var=child_state,
+                            function_types=function_types, widths=widths,
+                            prev_state_var="s")
+                        parts.append(f"({child_cond} -> {child_op})")
+                    theorem_name = f"{prop_name}_proved"
+                    theorem_stmt = (
+                        f"forall (s : state) (inputs : inputs), "
+                        + " /\\ ".join(parts))
+                else:
+                    coq_operand = _expr_to_coq(
+                        operand_parsed, state_types, input_types, memory_names, as_prop=True,
+                        state_var=new_state, function_types=function_types, widths=widths, prev_state_var="s"
 )
-                theorem_name = f"{prop_name}_proved"
-                theorem_stmt = f"forall (s : state) (inputs : inputs), {cond_str} -> {coq_operand}"
+                    theorem_name = f"{prop_name}_proved"
+                    theorem_stmt = f"forall (s : state) (inputs : inputs), {cond_str} -> {coq_operand}"
             else:
                 coq_operand = _expr_to_coq(
                     operand_parsed, state_types, input_types, memory_names, as_prop=True, state_var="s'", function_types=function_types, widths=widths

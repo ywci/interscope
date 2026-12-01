@@ -56,6 +56,8 @@ def convert_ast_to_isir_module(ast_module) -> SpecModule:
             'body': getattr(f, 'body', None),
             'recursive': bool(getattr(f, 'recursive', False)),
             'measure': getattr(f, 'measure', None),
+            'effect': getattr(f, 'effect', 'pure') or 'pure',
+            'contract': getattr(f, 'contract', None),
         })
     for a in getattr(ast_module, 'axioms', []):
         spec_mod.axioms.append({
@@ -72,10 +74,17 @@ def convert_ast_to_isir_module(ast_module) -> SpecModule:
 
     # State elements
     for state in getattr(ast_module, 'state', []):
+        data_type = _serialize_type(state.type)
+        sibling_depth = getattr(state, 'depth', None)
+        if state.kind == "memory" and sibling_depth is not None \
+                and not data_type.startswith("memory(") \
+                and not data_type.startswith("array("):
+            # Sibling-form flat memory: type: "bits<N>" + depth: D beside it.
+            data_type = f"memory({data_type}, {sibling_depth})"
         spec_mod.state_ops.append(SpecStateOp(
             state_name=state.name,
             kind=state.kind,
-            data_type=_serialize_type(state.type),
+            data_type=data_type,
             initial=state.initial,
             attributes=getattr(state, 'attributes', [])
 ))
@@ -176,7 +185,13 @@ def _serialize_type(type_spec) -> str:
             fields = type_spec.get('fields', {})
             field_strs = [f"{k}:{v}" for k, v in fields.items()]
             return f"struct({{{', '.join(field_strs)}}})"
-        return str(type_spec)
+        if 'depth' in type_spec or 'size' in type_spec:
+            # Flat memory form: {"type": "bits<N>", "depth": D} — the element
+            # type is `kind` and the depth must survive into the SpecModule
+            # (the SAT-gate bridge derives the address width from it).
+            depth = type_spec.get('depth') or type_spec.get('size') or 0
+            return f"memory({kind}, {depth})"
+        return str(kind) if kind else str(type_spec)
     return str(type_spec)
 
 

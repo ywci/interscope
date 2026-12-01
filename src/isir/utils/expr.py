@@ -113,6 +113,24 @@ def parse_sexpr(s: Union[str, List, int, bool]) -> Any:
     if isinstance(result, list) and len(result) == 1 and isinstance(result[0], list) and not result[0]:
         raise ExprError("Empty expression")
 
+    # Interop aliases: some spec emitters produce C-style bitwise heads; ISIR's
+    # canonical ops are `and`/`or`/`shr`/`shl`.  Normalise them here so every
+    # consumer (reference evaluator, Coq/ACL2 lowerings, SMT encoders, the
+    # SAT gate) sees one operator surface.  The aliases are unambiguous — no
+    # ISIR construct uses `&`, `|`, `>>`, or `<<`.
+    _OP_ALIASES = {"&": "and", "|": "or", ">>": "shr", "<<": "shl"}
+
+    def _normalize(e):
+        if isinstance(e, list) and e and isinstance(e[0], str):
+            e[0] = _OP_ALIASES.get(e[0], e[0])
+            for a in e:
+                _normalize(a)
+        elif isinstance(e, list):
+            for a in e:
+                _normalize(a)
+
+    _normalize(result)
+
     def _check_empty(expr):
         if isinstance(expr, list):
             if not expr:

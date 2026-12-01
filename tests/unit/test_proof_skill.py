@@ -299,3 +299,43 @@ class TestProofSkillModelCheck(unittest.TestCase):
             self.assertTrue(result.success)
             mock_mc.assert_called_once()
             self.assertIsNone(mock_mc.call_args.kwargs["assertions_path"])
+
+
+class TestMCLemmaPreparation(unittest.TestCase):
+    """The MC-lemma pre-pass must populate evidence even without sby RTL."""
+
+    def setUp(self):
+        self.config = {"proof": {"max_repair_attempts": 3}}
+        self.skill = LLMProofSkill(config=self.config)
+
+    @patch("isir.verification.mc_smt.run_smt_mc",
+           return_value={"status": "proved", "counterexample_trace": None,
+                         "details": {"engine": "sat"}, "error": None})
+    @patch("isir.evidence.annotator.add_evidence_to_registry")
+    def test_prepare_falls_back_to_smt_route_without_rtl(self, mock_add, mock_run):
+        """No `rtl_file_path` in the context (e.g. Kōika RTL generation
+        failed): the pre-pass populates the MC lemma via the SMT route so the
+        `exact …_mc` shortcut still fires on cold runs."""
+        from isir.dialects import isir
+        mod = isir.SpecModule(name="smtdesign")
+        mod.proof_obligations.append(
+            {"property": "p", "engine": "model_checking", "backend": None})
+        self.skill._prepare_model_check_lemmas({"spec_module": mod})
+        mock_run.assert_called_once_with(mod, "p")
+        mock_add.assert_called_once()
+        kwargs = mock_add.call_args[1]
+        self.assertEqual(kwargs["design_name"], "smtdesign")
+        self.assertEqual(kwargs["property_name"], "p")
+        evidence = mock_add.call_args[0][0]
+        self.assertEqual(evidence.engine, "induction")
+
+    @patch("isir.verification.mc_smt.run_smt_mc", return_value=None)
+    @patch("isir.evidence.annotator.add_evidence_to_registry")
+    def test_prepare_no_evidence_when_smt_unresolved(self, mock_add, mock_run):
+        from isir.dialects import isir
+        mod = isir.SpecModule(name="smtdesign2")
+        mod.proof_obligations.append(
+            {"property": "p", "engine": "model_checking", "backend": None})
+        self.skill._prepare_model_check_lemmas({"spec_module": mod})
+        mock_run.assert_called_once()
+        mock_add.assert_not_called()

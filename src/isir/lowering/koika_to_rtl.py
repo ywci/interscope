@@ -679,15 +679,25 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int]) -
 def _infer_expr_width(expr: Any, reg_widths: dict) -> int:
     if isinstance(expr, str):
         return reg_widths.get(_reg_ctor(expr), 32)
+    if isinstance(expr, int):
+        # Integer literals carry their own bit_length; otherwise a wide
+        # constant next to a narrow register truncates to the register's
+        # width and silently loses the high bits.
+        return max(1, expr.bit_length())
+    if isinstance(expr, bool):
+        return 1
     if isinstance(expr, list) and len(expr) > 0:
         op = expr[0]
         if op == 'read' and len(expr) > 1:
             return reg_widths.get(_reg_ctor(expr[1]), 32)
         if op in ('add', 'sub', 'and', 'or', 'band', 'bor', 'land', 'lor', 'not', 'ite', 'min', 'max'):
-            for arg in expr[1:]:
-                w = _infer_expr_width(arg, reg_widths)
-                if w != 32:
-                    return w
+            ws = [_infer_expr_width(arg, reg_widths) for arg in expr[1:]]
+            ws = [w for w in ws if w != 32]
+            if ws:
+                # The operand width is the MAX over the operands (a wide
+                # literal next to a narrow register must widen the operation,
+                # not truncate the literal).
+                return max(ws)
         if op == 'slice' and len(expr) > 2:
             try:
                 return int(expr[1]) - int(expr[2]) + 1
@@ -707,7 +717,15 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
             expr &= (1 << current_width) - 1
         return f"|{current_width}`d{expr}|"
     if isinstance(expr, str):
-        return f"read0({_reg_ctor(expr)})"
+        name = _reg_ctor(expr)
+        rw = reg_widths.get(name, 32)
+        if rw == current_width:
+            return f"read0({name})"
+        if rw < current_width:
+            return f"zeroExtend(read0({name}), {current_width})"
+        raise ExprError(
+            f"Register '{expr}' ({rw} bits) read in a narrower "
+            f"{current_width}-bit context")
 
     if not isinstance(expr, list) or len(expr) == 0:
         return str(expr)
@@ -716,15 +734,25 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
     args = expr[1:]
 
     if op == 'read':
-        return f"read0({_reg_ctor(args[0])})"
+        name = _reg_ctor(args[0])
+        rw = reg_widths.get(name, 32)
+        if rw == current_width:
+            return f"read0({name})"
+        if rw < current_width:
+            return f"zeroExtend(read0({name}), {current_width})"
+        raise ExprError(
+            f"Register '{args[0]}' ({rw} bits) read in a narrower "
+            f"{current_width}-bit context")
 
     if op in ('add', 'sub'):
         sym = {'add': '+', 'sub': '-'}[op]
-        body = f"({_coq_bits_expr(args[0], reg_widths, current_width)} {sym} {_coq_bits_expr(args[1], reg_widths, current_width)})"
-        # `+`/`-` wrap to the operand width; widen to `current_width` when the
-        # enclosing comparison needs a wider common width (e.g. `ge (add x y) 256`).
         op_w = _infer_expr_width(expr, reg_widths)
-        if op_w != 32 and op_w < current_width:
+        # `+`/`-` wrap to the operand width; clamp operands to the enclosing
+        # width so a widened accumulator cannot overflow a narrower register
+        # write ((a + b) mod 2^w == (a mod 2^w + b mod 2^w) mod 2^w).
+        w = min(op_w, current_width)
+        body = f"({_coq_bits_expr(args[0], reg_widths, w)} {sym} {_coq_bits_expr(args[1], reg_widths, w)})"
+        if w < current_width:
             # `zeroExtend(a, b)` extends `a` to *target* width `b`.
             return f"zeroExtend({body}, {current_width})"
         return body
@@ -741,11 +769,14 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
         op_width = _infer_expr_width(expr, reg_widths)
         if op_width == 32:
             op_width = current_width
-            
+        op_width = min(op_width, current_width)
+
         if op == 'not':
-            return f"(! {_coq_bits_expr(args[0], reg_widths, op_width)})"
+            result = f"(! {_coq_bits_expr(args[0], reg_widths, op_width)})"
+            return f"zeroExtend({result}, {current_width})" if op_width < current_width else result
         sym = '^' if op == 'xor' else ('&&' if op in ('and', 'band', 'land') else '||')
-        return f"({_coq_bits_expr(args[0], reg_widths, op_width)} {sym} {_coq_bits_expr(args[1], reg_widths, op_width)})"
+        result = f"({_coq_bits_expr(args[0], reg_widths, op_width)} {sym} {_coq_bits_expr(args[1], reg_widths, op_width)})"
+        return f"zeroExtend({result}, {current_width})" if op_width < current_width else result
         
     elif op in ('eq', 'neq', 'gt', 'lt', 'gte', 'lte', 'le', 'ge'):
         w0 = _infer_expr_width(args[0], reg_widths)
@@ -782,7 +813,20 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
         
     elif op in _BLACKBOX_NAMES:
         arg_coq = " ".join(_coq_bits_expr(a, reg_widths, current_width) for a in args)
-        return f"extcall {_capitalize(op)}({arg_coq})"
+        sig = _BLACKBOX_SIGNATURES.get(op, {})
+        ret_raw = sig.get("return", "bits<1>")
+        try:
+            rw = _safe_width(_resolve_type(str(ret_raw), {}))
+        except Exception:
+            rw = 1
+        if rw > current_width:
+            # The Kōika DSL has no truncation primitive; a blackbox returning
+            # wider than the enclosing register write cannot be emitted here.
+            raise ExprError(
+                f"Blackbox '{op}' returns {rw} bits in a {current_width}-bit "
+                "context — unsupported by the Kōika DSL (use the sat route)")
+        call = f"extcall {_capitalize(op)}({arg_coq})"
+        return f"zeroExtend({call}, {current_width})" if rw < current_width else call
 
     elif op in ('slice', 'mul', 'mul_full'):
         raise ExprError(f"Unsupported operator (should have been skipped): {op}")

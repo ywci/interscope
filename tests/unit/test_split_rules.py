@@ -124,7 +124,9 @@ def test_split_preserves_priority_and_attributes():
 
     for r in new_mod.rule_ops:
         assert r.priority == 7
-        assert r.rule_attributes == ["split", "atomic"]
+        # The splitter tags each child with its pre-split parent name so
+        # parent-scoped transition properties survive the rename.
+        assert r.rule_attributes == ["split", "atomic", "parent:exec"]
 
 
 def test_rule_without_split_attribute_is_not_split():
@@ -343,3 +345,22 @@ def test_flatten_ite_chain_single_level():
     assert conditions == ["(read op)"]
     assert bodies == [["write", "out", 1]]
     assert default == ["write", "out", 2]
+
+
+def test_module_copy_preserves_function_declarations():
+    """The rule-splitting pass must not drop function declarations (regression:
+    `_copy_module_structure` used to omit `functions`)."""
+    from isir.dialects import isir
+    from isir.lowering.split_rules import _copy_module_structure
+    mod = isir.SpecModule(name="fnmod")
+    mod.functions.append({"name": "OsMemAlloc", "params": [{"name": "size", "type": "bits<32>"}],
+                          "return": "bits<64>", "body": None, "recursive": False,
+                          "measure": None, "effect": "stateful", "contract": {"pre": "true"}})
+    mod.axioms.append({"name": "ax1", "forall": [], "statement": "true"})
+    mod.invariants.append({"name": "inv1", "statement": "true"})
+    mod.source_name = "orig_name"
+    copied = _copy_module_structure(mod)
+    assert copied.functions == mod.functions
+    assert copied.axioms == mod.axioms
+    assert copied.invariants == mod.invariants
+    assert copied.source_name == "orig_name"
