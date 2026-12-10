@@ -10,7 +10,8 @@ from typing import Tuple
 
 def resolve_cti(init_values, transitions, widths, inv_pred,
                 cti_probe_k: int, functions=None, assumes=None,
-                max_rounds: int = 16) -> Tuple[object, bool]:
+                max_rounds: int = 16, session=None, env=None,
+                primed=None) -> Tuple[object, bool]:
     """Resolve an IND_STEP SAT by BLOCKING spurious CTI models.
 
     Returns ``(cti_reachable, composed_replay_checked)`` where
@@ -29,15 +30,37 @@ def resolve_cti(init_values, transitions, widths, inv_pred,
     )
     from isir.verification.sat_gate.lemma_hint import _cube_to_predicate
 
+    from isir.verification.sat_gate import smt_encode
     blocked: list = []
     for _ in range(max_rounds):
-        status, s_state, s_prime = solve_smt_ind_step_model(
-            inv_pred, transitions, widths, blocked_cubes=blocked,
-            functions=functions, assumes=assumes)
-        if status == "unsat":
-            return None, False  # all CTI cubes blocked -> inductive
-        if status != "sat" or not s_state or not s_prime:
-            return False, False  # unknown -> conservative fallback
+        if session is not None:
+            # Current and primed values share the same key names; disambiguate
+            # with the primed-name convention (apostrophe is a legal SMT
+            # symbol, unlike the `#` marker).
+            names = {n: env[n] for n in env}
+            names.update({n + "'": primed[n] for n in primed})
+            status, vals = session.model(
+                smt_encode._always_query_asserts(
+                    inv_pred, init_values, widths, {}, env, primed,
+                    functions=functions, blocked_cubes=blocked, base=False),
+                names)
+            if status == "unsat":
+                return None, False  # all CTI cubes blocked -> inductive
+            if status != "sat" or not vals:
+                return False, False  # unknown -> conservative fallback
+            s_state = {n: vals[n] for n in env if n in vals}
+            s_prime = {n: vals[n + "'"] for n in primed
+                       if (n + "'") in vals}
+            if not s_state or not s_prime:
+                return False, False
+        else:
+            status, s_state, s_prime = solve_smt_ind_step_model(
+                inv_pred, transitions, widths, blocked_cubes=blocked,
+                functions=functions, assumes=assumes)
+            if status == "unsat":
+                return None, False  # all CTI cubes blocked -> inductive
+            if status != "sat" or not s_state or not s_prime:
+                return False, False  # unknown -> conservative fallback
         cube = {n: v for n, v in s_state.items()}
         pred = _cube_to_predicate(frozenset(cube.items()))
         probe = solve_smt_reachability(init_values, transitions, widths, pred,

@@ -123,7 +123,7 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         raise ValueError(f"malformed term {term!r}")
 
     op, args = term[0], term[1:]
-    if op == "read":
+    if op in ("read", "prev"):
         return env[args[0]]
     if op == "mem_read":
         mem = args[0]
@@ -359,23 +359,21 @@ def _declare(env: Dict[str, str], widths: Dict[str, int],
     return lines
 
 
-def solve_smt_ind_step_with_memory(inv_pred, transitions: Dict[str, str],
-                                   mem_transitions: Dict[str, str],
-                                   widths, memories,
-                                   functions: Optional[Dict[str, "tuple[list, int]"]] = None,
-                                   assumes=None) -> str:
-    """IND_STEP for a memory-bearing design (QF_ABV): Inv ∧ T ∧ ¬Inv'."""
+def _always_common(transitions, mem_transitions, widths, memories,
+                   functions=None, assumes=None):
+    """Declarations + T(s,s') + assumptions — the preamble shared by every
+    always-kind query (base/step/model) for one design."""
     env: Dict[str, str] = {}
     decls = _declare(env, widths, memories, functions=functions)
-    asserts = [f"(assert {_pred(inv_pred, widths, env, memories, functions=functions)})"]
-    primed: Dict[str, str] = dict(env)  # inputs map to themselves
+    primed: Dict[str, str] = dict(env)
+    asserts = []
     for name, nxt in transitions.items():
         w = widths[name]
         p = name.replace("'", "_p") + "n"
         primed[name] = p
         decls.append(f"(declare-const {p} (_ BitVec {w}))")
         asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, memories=memories, functions=functions)}))")
-    for mem, nxt in mem_transitions.items():
+    for mem, nxt in (mem_transitions or {}).items():
         elem_w, addr_w = memories[mem]
         p = mem.replace("'", "_p") + "n"
         primed[mem] = p
@@ -383,8 +381,46 @@ def solve_smt_ind_step_with_memory(inv_pred, transitions: Dict[str, str],
         asserts.append(f"(assert (= {p} {_term(nxt, widths, env, memories=memories, functions=functions)}))")
     asserts += _render_assumes(assumes, widths, env, memories=memories, functions=functions)
     asserts += _render_assumes(assumes, widths, primed, memories=memories, functions=functions)
-    inv2 = _pred(inv_pred, widths, primed, memories, functions=functions)
-    asserts.append(f"(assert (not {inv2}))")
+    return decls, asserts, env, primed
+
+
+def _always_query_asserts(inv_pred, init_values, widths, memories, env, primed,
+                          functions=None, blocked_cubes=None, base=False):
+    """The property-specific asserts for one always-kind query:
+    BASE: init(s) ∧ ¬Inv(s); STEP: Inv(s) ∧ ¬Inv(s') ∧ ¬blocked cubes."""
+    asserts = []
+    if base:
+        for name, val in init_values.items():
+            if name in memories:
+                continue
+            w = widths[name]
+            asserts.append(f"(assert (= {env[name]} (_ bv{val} {w})))")
+        asserts.append(f"(assert (not {_pred(inv_pred, widths, env, memories=memories, functions=functions)}))")
+    else:
+        asserts.append(f"(assert {_pred(inv_pred, widths, env, memories=memories, functions=functions)})")
+        asserts.append(f"(assert (not {_pred(inv_pred, widths, primed, memories=memories, functions=functions)}))")
+        for cube in (blocked_cubes or []):
+            parts = [_pred(["eq", ["read", n], v], widths, env, functions=functions)
+                     for n, v in sorted(cube.items())]
+            conj = parts[0]
+            for p2 in parts[1:]:
+                conj = f"(and {conj} {p2})"
+            asserts.append(f"(assert (not {conj}))")
+    return asserts
+
+
+def solve_smt_ind_step_with_memory(inv_pred, transitions: Dict[str, str],
+                                   mem_transitions: Dict[str, str],
+                                   widths, memories,
+                                   functions: Optional[Dict[str, "tuple[list, int]"]] = None,
+                                   assumes=None) -> str:
+    """IND_STEP for a memory-bearing design (QF_ABV): Inv ∧ T ∧ ¬Inv'."""
+    decls, pre_asserts, env, primed = _always_common(
+        transitions, mem_transitions, widths, memories,
+        functions=functions, assumes=assumes)
+    asserts = pre_asserts + _always_query_asserts(
+        inv_pred, {}, widths, memories, env, primed,
+        functions=functions, base=False)
     return _run_smt(decls + asserts,
                     logic=("QF_AUFBV" if functions else "QF_ABV"),
                     timeout=300)
@@ -393,34 +429,21 @@ def solve_smt_ind_step_with_memory(inv_pred, transitions: Dict[str, str],
 def solve_smt_base_entail(init_values: Dict[str, int], inv_pred, widths,
                           functions: Optional[Dict[str, "tuple[list, int]"]] = None,
                           assumes=None) -> str:
-    env: Dict[str, str] = {}
-    decls = _declare(env, widths, functions=functions)
-    asserts = []
-    for name, val in init_values.items():
-        w = widths[name]
-        asserts.append(f"(assert (= {env[name]} (_ bv{val} {w})))")
-    asserts += _render_assumes(assumes, widths, env)
-    asserts.append(f"(assert (not {_pred(inv_pred, widths, env, functions=functions)}))")
+    decls, pre_asserts, env, primed = _always_common({}, {}, widths, {},
+                                                     functions=functions, assumes=assumes)
+    asserts = pre_asserts + _always_query_asserts(
+        inv_pred, init_values, widths, {}, env, primed, functions=functions,
+        base=True)
     return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))
 
 
 def solve_smt_ind_step(inv_pred, transitions: Dict[str, str], widths,
                        functions: Optional[Dict[str, "tuple[list, int]"]] = None,
                        assumes=None) -> str:
-    env: Dict[str, str] = {}
-    decls = _declare(env, widths, functions=functions)
-    asserts = [f"(assert {_pred(inv_pred, widths, env, functions=functions)})"]
-    primed: Dict[str, str] = dict(env)  # inputs map to themselves
-    for name, nxt in transitions.items():
-        w = widths[name]
-        p = name.replace("'", "_p") + "n"
-        primed[name] = p
-        decls.append(f"(declare-const {p} (_ BitVec {w}))")
-        asserts.append(f"(assert (= {p} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
-    asserts += _render_assumes(assumes, widths, env, functions=functions)
-    asserts += _render_assumes(assumes, widths, primed, functions=functions)
-    inv2 = _pred(inv_pred, widths, primed, functions=functions)
-    asserts.append(f"(assert (not {inv2}))")
+    decls, pre_asserts, env, primed = _always_common(
+        transitions, {}, widths, {}, functions=functions, assumes=assumes)
+    asserts = pre_asserts + _always_query_asserts(
+        inv_pred, {}, widths, {}, env, primed, functions=functions, base=False)
     return _run_smt(decls + asserts, logic=("QF_AUFBV" if functions else "QF_ABV"))
 
 
@@ -601,7 +624,7 @@ def solve_smt_bad_cube_step_model(local_blocks, transitions: Dict[str, str],
 # lowering dispatches on.  mc_smt's classifier admits exactly this set (plus
 # memories), and the drift-guard test asserts each op still renders.
 SMT_SUPPORTED_OPS = frozenset({
-    "read", "mem_read", "mem_write", "const", "add", "sub", "ite",
+    "read", "prev", "mem_read", "mem_write", "const", "add", "sub", "ite",
     "and", "or", "xor", "not", "implies",
     "eq", "neq", "le", "lte", "ge", "gte", "lt", "gt",
     "slice", "concat", "mul", "mul_full", "div", "mod", "rem",
@@ -651,14 +674,10 @@ def _rewrite_transition_operand(expr, primed_env):
     return expr
 
 
-def _transition_asserts(operand, cond_pred, init_values, transitions,
-                        mem_transitions, widths, memories, functions, assumes,
-                        blocked_cubes, base: bool):
-    """Declarations + asserts for the transition-kind queries.
-
-    BASE asserts init(s); STEP asserts cond(s).  Both assert T(s, s') and
-    ``not operand[read->s', prev->s]``.
-    """
+def _transition_common(transitions, mem_transitions, widths, memories,
+                       functions, assumes):
+    """Declarations + the T(s,s') asserts + the environment assumptions — the
+    design-level preamble shared by every transition query."""
     env = {n: n for n in widths}
     primed = {n: n + "n" for n in widths}
     decls = []
@@ -670,10 +689,6 @@ def _transition_asserts(operand, cond_pred, init_values, transitions,
             decls.append(f"(declare-const {mem} (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
             decls.append(f"(declare-const {mem}n (Array (_ BitVec {addr_w}) (_ BitVec {elem_w})))")
     primed_mem = {m: m + "n" for m in (memories or {})}
-    merged_env = dict(env)
-    merged_env.update({f"__primed_{n}": v for n, v in primed.items()})
-    for m in (memories or {}):
-        merged_env[f"__primed_{m}"] = primed_mem[m]
     asserts = []
     for n, nxt in transitions.items():
         w = widths[n]
@@ -687,14 +702,25 @@ def _transition_asserts(operand, cond_pred, init_values, transitions,
         asserts.append(f"(assert (= {primed_mem[mem]} (store {env[mem]} {idx} {val})))")
     asserts += _render_assumes(assumes, widths, env, memories, functions)
     asserts += _render_assumes(assumes, widths, primed, memories, functions)
+    return decls, asserts, env, primed, primed_mem
+
+
+def _transition_query_asserts(operand, cond_pred, init_values, widths,
+                              memories, env, primed, primed_mem, functions,
+                              blocked_cubes, base: bool):
+    """The property-specific asserts for one transition query."""
+    merged_env = dict(env)
+    merged_env.update({f"__primed_{n}": v for n, v in primed.items()})
+    for m in (memories or {}):
+        merged_env[f"__primed_{m}"] = primed_mem[m]
+    asserts = []
     if base and init_values:
         for n, v in init_values.items():
             w = widths[n]
             if n in memories:
                 continue
             if isinstance(v, bool):
-                bv = "#b1" if v else "#b0"
-                asserts.append(f"(assert (= {env[n]} {bv}))")
+                asserts.append(f"(assert (= {env[n]} {'#b1' if v else '#b0'}))")
             else:
                 asserts.append(f"(assert (= {env[n]} (_ bv{v} {w})))")
     if not base and cond_pred is not None:
@@ -708,6 +734,22 @@ def _transition_asserts(operand, cond_pred, init_values, transitions,
         for p2 in parts[1:]:
             conj = f"(and {conj} {p2})"
         asserts.append(f"(assert (not {conj}))")
+    return asserts
+
+
+def _transition_asserts(operand, cond_pred, init_values, transitions,
+                        mem_transitions, widths, memories, functions, assumes,
+                        blocked_cubes, base: bool):
+    """Declarations + asserts for the transition-kind queries.
+
+    BASE asserts init(s); STEP asserts cond(s).  Both assert T(s, s') and
+    ``not operand[read->s', prev->s]``.
+    """
+    decls, asserts, env, primed, primed_mem = _transition_common(
+        transitions, mem_transitions, widths, memories, functions, assumes)
+    asserts += _transition_query_asserts(
+        operand, cond_pred, init_values, widths, memories, env, primed,
+        primed_mem, functions, blocked_cubes, base)
     names = " ".join(f"{env[n]} {primed[n]}" for n in widths)
     return decls, asserts, names, env, primed
 

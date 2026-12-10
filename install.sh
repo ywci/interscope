@@ -926,6 +926,58 @@ EOF
     cd "$SCRIPT_DIR"
 }
 
+install_kalyx() {
+    if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+
+    log_info "Setting up Kalyx (verified Kōika-to-Calyx compiler)..."
+
+    if ! command -v opam &>/dev/null; then
+        log_warning "opam not found. Kalyx requires opam (dune). Skipping Kalyx."
+        return 0
+    fi
+    eval "$(opam env)" 2>/dev/null || true
+    if ! command -v dune &>/dev/null; then
+        log_warning "dune not found in the opam environment. Skipping Kalyx."
+        return 0
+    fi
+
+    local KALYX_DIR="$SCRIPT_DIR/third_party/kalyx"
+    if [[ -d "$KALYX_DIR" ]]; then
+        log_info "Kalyx directory already exists. Pulling latest changes..."
+        (cd "$KALYX_DIR" && git pull) || log_warning "Failed to update Kalyx. Using existing version."
+    else
+        mkdir -p "$(dirname "$KALYX_DIR")"
+        if ! git clone https://github.com/ywci/kalyx.git "$KALYX_DIR"; then
+            log_warning "Kalyx clone failed; skipping Kalyx."
+            return 0
+        fi
+    fi
+
+    log_info "Building Kalyx (Coq theory + extraction + OCaml)..."
+    if (cd "$KALYX_DIR" && ./run.sh build); then
+        log_success "Kalyx built at third_party/kalyx."
+    else
+        log_warning "Kalyx build failed; the kalyx RTL backend will be unavailable."
+        return 0
+    fi
+
+    # Calyx (Rust) turns the emitted .futil into synthesizable Verilog.
+    if command -v calyx &>/dev/null; then
+        log_info "Calyx already installed."
+    elif command -v cargo &>/dev/null; then
+        log_info "Installing the Calyx compiler under third_party/..."
+        if cargo install --root "$SCRIPT_DIR/third_party" calyx; then
+            log_success "Calyx installed under third_party/bin."
+        else
+            log_warning "cargo install calyx failed; the kalyx path will stop at .futil."
+        fi
+    else
+        log_warning "cargo not found; the kalyx path will stop at .futil (install Rust to reach Verilog)."
+    fi
+}
+
 install_symbiyosys() {
     if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
         return 0
@@ -1069,6 +1121,7 @@ install_acl2_mcp
 install_rocq_mcp
 install_iverilog
 install_koika
+install_kalyx
 install_symbiyosys
 
 if [[ "$INSTALL_EXTERNAL" == "true" ]]; then

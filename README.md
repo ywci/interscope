@@ -30,7 +30,7 @@ The project provides:
 
 ---
 
-## 🚀 Quick Installation
+## 🚀 Quick Start
 
 ```bash
 git clone https://github.com/ywci/interscope.git

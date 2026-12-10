@@ -4,7 +4,7 @@
 # operand) into a bit-blasted formula. Backend-agnostic w.r.t. the model
 # encoding path, but it drives the shared bit-blaster.
 
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Tuple, Dict, List, Optional, Sequence, Union
 from isir.utils.expr import parse_sexpr
 from isir.verification.sat_gate.bitblast import BitBlaster
 
@@ -208,22 +208,15 @@ def compile_base_entail(init_values: Dict[str, int], inv_pred: Union[str, List],
     return blaster
 
 
-def compile_ind_step(inv_pred: Union[str, List],
-                     transitions: Dict[str, Union[str, List]],
-                     widths: Dict[str, int]) -> BitBlaster:
-    """Compile ``Inv(s) ∧ T(s,s') ∧ ¬Inv(s')`` (IND_STEP).
+def compile_transitions(transitions: Dict[str, Union[str, List]],
+                        widths: Dict[str, int]) -> "Tuple[BitBlaster, Dict[str, str]]":
+    """Compile the transition relation T(s,s') alone — the shareable fragment
+    for incremental reuse across properties with the same COI slice.
 
-    ``transitions`` maps each state signal to its next-state S-expression over
-    the current state (e.g. ``{"count": "(add (read count) 1)"}``).
+    Returns ``(blaster, primed_map)`` where ``primed_map`` maps each signal to
+    its primed name (interned in the blaster's symbol table).
     """
     blaster = BitBlaster()
-
-    # 1. Inv(s) — the invariant on the current state.
-    inv = lower_pred(inv_pred, blaster, widths)
-    blaster.cnf.add([inv])
-
-    # 2. T(s,s') — for each signal, intern the primed var and tie it to the
-    #    lowered next-state expression.
     primed_map: Dict[str, str] = {}
     for name, next_expr in transitions.items():
         w = widths[name]
@@ -233,12 +226,31 @@ def compile_ind_step(inv_pred: Union[str, List],
         eq = blaster.blast_eq(primed, nxt)
         blaster.cnf.add([eq])  # primed == nxt
         primed_map[name] = pname
+    return blaster, primed_map
 
-    # 3. ¬Inv(s') — the invariant on the next (primed) state, negated.
-    inv_prime = lower_pred(inv_pred, blaster, widths, name_map=primed_map)
-    blaster.cnf.add([-inv_prime])
 
-    return blaster
+def ind_step_from_t(t_blaster: BitBlaster, inv_pred: Union[str, List],
+                    widths: Dict[str, int],
+                    primed_map: Dict[str, str]) -> BitBlaster:
+    """Add ``Inv(s) ∧ ¬Inv(s')`` to a T-only blaster (a fresh COPY of a cached
+    T fragment), completing the IND_STEP formula."""
+    inv = lower_pred(inv_pred, t_blaster, widths)
+    t_blaster.cnf.add([inv])
+    inv_prime = lower_pred(inv_pred, t_blaster, widths, name_map=primed_map)
+    t_blaster.cnf.add([-inv_prime])
+    return t_blaster
+
+
+def compile_ind_step(inv_pred: Union[str, List],
+                     transitions: Dict[str, Union[str, List]],
+                     widths: Dict[str, int]) -> BitBlaster:
+    """Compile ``Inv(s) ∧ T(s,s') ∧ ¬Inv(s')`` (IND_STEP).
+
+    ``transitions`` maps each state signal to its next-state S-expression over
+    the current state (e.g. ``{"count": "(add (read count) 1)"}``).
+    """
+    blaster, primed_map = compile_transitions(transitions, widths)
+    return ind_step_from_t(blaster, inv_pred, widths, primed_map)
 
 
 def compile_bad_cube_step_with_selectors(

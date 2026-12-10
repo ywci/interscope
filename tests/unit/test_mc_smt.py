@@ -258,7 +258,8 @@ def test_supported_op_surface_renders():
     env = {"a": "a", "b": "b", "p": "p", "q": "q", "x": "x", "i": "i", "m": "m"}
     memories = {"m": (8, 4)}
     term_shapes = {
-        "read": ["read", "x"], "mem_read": ["mem_read", "m", "i"],
+        "read": ["read", "x"], "prev": ["prev", "x"],
+        "mem_read": ["mem_read", "m", "i"],
         "mem_write": ["mem_write", "m", "i", "a"],
         "const": ["const", 5], "add": ["add", "a", "b"], "sub": ["sub", "a", "b"],
         "ite": ["ite", "p", "a", "b"], "and": ["and", "p", "q"],

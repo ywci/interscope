@@ -3,8 +3,11 @@
 # End-to-end gate runner: obligation -> policy -> compile -> solve -> certify
 # -> disposition. This is the integration point the PERF path would call.
 
+import logging
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 from isir.verification.sat_gate.isir_bridge import (
     always_operand, initial_values, memories_of, memory_transitions_of,
     transitions_of, widths_of
@@ -12,7 +15,12 @@ from isir.verification.sat_gate.isir_bridge import (
 from isir.verification.sat_gate.function_inliner import (
     functions_of, inline_functions, sexpr_to_string,
 )
-from isir.verification.sat_gate.compile_dyn import compile_base_entail, compile_ind_step
+from isir.verification.sat_gate.compile_dyn import (
+    compile_base_entail, compile_ind_step, compile_transitions, ind_step_from_t,
+)
+from isir.verification.sat_gate.coi import compute_support, slice_transitions
+from isir.verification.sat_gate.bitblast import BitBlaster
+from isir.verification.sat_gate import sat_cache_store
 from isir.verification.sat_gate.solver_oneshot import solve_cnf
 from isir.verification.sat_gate.smt_encode import solve_smt_ind_step_with_memory
 from isir.verification.sat_gate.obligation import classify_predicate
@@ -51,6 +59,14 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
     mem_transitions = memory_transitions_of(spec_module)
     init = initial_values(spec_module)
     functions = functions_of(spec_module)
+    # Incremental reuse via the cone of influence: inlining and the CNF
+    # compilation of the transition relation are pure functions of the
+    # property's COI slice, so they are computed once per slice instead of
+    # once per property.
+    transitions = {k: inline_functions(v, functions) for k, v in transitions.items()}
+    mem_transitions = {k: inline_functions(v, functions) for k, v in mem_transitions.items()}
+    _cnf_cache = {}
+    _t_cache = {}
     results: List[GateResult] = []
 
     for prop in (getattr(spec_module, "property_ops", []) or []):
@@ -63,11 +79,12 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
         metrics.eligible_pre += 1
 
         # inline functions ALWAYS: built-ins (min/max/clamp8/…) need no
-        # user-defined function table.
+        # user-defined function table.  The transition relation itself was
+        # inlined once above.
         inv = inline_functions(inv, functions)
-        transitions = {k: inline_functions(v, functions) for k, v in transitions.items()}
-        mem_transitions = {k: inline_functions(v, functions) for k, v in mem_transitions.items()}
         inv_str = inv if isinstance(inv, str) else sexpr_to_string(inv)
+        _support = compute_support(inv, transitions, memories)
+        _sliced = slice_transitions(transitions, _support) if not memories else transitions
 
         reject = classify_predicate(inv_str)
         if reject:
@@ -110,7 +127,41 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
 
         try:
             base = compile_base_entail(init, inv, widths)
-            step = compile_ind_step(inv, transitions, widths)
+            # Incremental reuse: the T-only fragment is a pure function of the
+            # COI slice, so it is compiled once per slice; each property adds
+            # its own Inv(s) ∧ ¬Inv(s') bits to a COPY of that fragment.  The
+            # whole-formula cache (slice, operand) covers exact repeats.
+            cache_key = (_support, inv_str) if not memories else None
+            if cache_key is not None and cache_key in _cnf_cache:
+                step = _cnf_cache[cache_key]
+            elif not memories:
+                t_key = _support
+                if t_key in _t_cache:
+                    t_blaster, primed_map = _t_cache[t_key]
+                    step = ind_step_from_t(t_blaster.copy(), inv, widths, primed_map)
+                else:
+                    # Persistent reuse: the bit-blasted T fragment is a pure
+                    # function of the slice; cold processes load it from the
+                    # on-disk cache instead of recompiling.
+                    fkey = sat_cache_store.fragment_key(_sliced, widths, "QF_ABV")
+                    data = sat_cache_store.load_fragment(fkey)
+                    if data is not None and isinstance(data, dict) \
+                            and "blaster" in data and "primed_map" in data:
+                        t_blaster = BitBlaster.deserialize(data["blaster"])
+                        primed_map = data["primed_map"]
+                        logger.info("Reused on-disk T fragment %s for slice %s",
+                                    fkey, sorted(_support))
+                    else:
+                        t_blaster, primed_map = compile_transitions(_sliced, widths)
+                        sat_cache_store.save_fragment(
+                            fkey, {"blaster": t_blaster.serialize(),
+                                   "primed_map": primed_map})
+                    _t_cache[t_key] = (t_blaster, primed_map)
+                    step = ind_step_from_t(t_blaster.copy(), inv, widths, primed_map)
+                if cache_key is not None:
+                    _cnf_cache[cache_key] = step
+            else:
+                step = compile_ind_step(inv, _sliced, widths)
         except (ValueError, AssertionError) as e:
             # fall back to the SMT route (handles shifts, multiplication, etc.)
             from isir.verification.sat_gate.smt_encode import solve_smt_ind_step

@@ -97,7 +97,8 @@ def _apply_mem_transition(mem: str, expr, state, mem_state, widths):
 
 def _resolve_cti_memory(init, transitions, mem_transitions, widths, memories,
                         inv_pred, prop_name: str = "?", probe_k: int = 8,
-                        functions=None, assumes=None):
+                        functions=None, assumes=None, session=None,
+                        env=None, primed=None):
     """Resolve a memory-design IND_STEP SAT into (reachable, replay_checked).
 
     Extracts the CTI models (registers + the memory reads the invariant and
@@ -109,14 +110,51 @@ def _resolve_cti_memory(init, transitions, mem_transitions, widths, memories,
     # reachable witness is found even when z3's first model is spurious.
     blocked = []
     for _ in range(4):
-        status, s_state, s_prime, s_mem, s_prime_mem = \
-            smt_encode.solve_smt_ind_step_model_with_memory(
-                inv_pred, transitions, mem_transitions, widths, memories,
-                blocked_cubes=blocked, functions=functions, assumes=assumes)
-        if status == "unsat":
-            return None, False  # blocked ind-step UNSAT -> inductive
-        if status != "sat" or not s_state or not s_prime:
-            return False, False
+        if session is not None:
+            from isir.verification.sat_gate.smt_encode import _collect_mem_selects
+            pairs: list = []
+            for text in ([inv_pred] + list(transitions.values()) + list(mem_transitions.values())):
+                for pair in _collect_mem_selects(text, memories):
+                    if pair not in pairs:
+                        pairs.append(pair)
+            names = {n: env[n] for n in env}
+            names.update({n + "'": primed[n] for n in primed})
+            for mem, idx in pairs:
+                addr_w = memories[mem][1]
+                cur = f"(select {env[mem]} {smt_encode._term_at_width(idx, addr_w, widths, env, memories=memories, functions=functions)})"
+                pri = f"(select {primed[mem]} {smt_encode._term_at_width(idx, addr_w, widths, primed, memories=memories, functions=functions)})"
+                names[f"{mem}@{idx}"] = cur
+                names[f"{mem}@{idx}'"] = pri
+            status, vals = session.model(
+                smt_encode._always_query_asserts(
+                    inv_pred, init, widths, memories, env, primed,
+                    functions=functions, base=False),
+                names)
+            if status == "unsat":
+                return None, False  # blocked ind-step UNSAT -> inductive
+            if status != "sat" or not vals:
+                return False, False
+            s_state = {n: vals[n] for n in env if n in vals}
+            s_prime = {n: vals[n + "'"] for n in primed
+                       if (n + "'") in vals and n in widths}
+            s_mem = {}
+            s_prime_mem = {}
+            for mem, idx in pairs:
+                if f"{mem}@{idx}" in vals:
+                    s_mem[(mem, idx)] = vals[f"{mem}@{idx}"]
+                if f"{mem}@{idx}'" in vals:
+                    s_prime_mem[(mem, idx)] = vals[f"{mem}@{idx}'"]
+            if not s_state or not s_prime:
+                return False, False
+        else:
+            status, s_state, s_prime, s_mem, s_prime_mem = \
+                smt_encode.solve_smt_ind_step_model_with_memory(
+                    inv_pred, transitions, mem_transitions, widths, memories,
+                    blocked_cubes=blocked, functions=functions, assumes=assumes)
+            if status == "unsat":
+                return None, False  # blocked ind-step UNSAT -> inductive
+            if status != "sat" or not s_state or not s_prime:
+                return False, False
 
         parts = [f"(eq (read {n}) {v})" for n, v in sorted(s_state.items())]
         for (mem, idx), val in sorted(s_mem.items()):
@@ -255,6 +293,24 @@ def _blackbox_functions(spec_module, widths) -> Dict[str, "tuple[list, int]"]:
 
 
 _CTI_PROBE_K = 8  # bounded-reachability depth for CTI resolution
+
+# Design-keyed incremental-session pool: properties of one design share the
+# same T preamble (declarations + transitions + directive assumptions), so the
+# solver process and the preamble are reused across properties instead of
+# being re-created per property.  Bounded to avoid unbounded process growth.
+_SESSION_POOL: "Dict[int, object]" = {}
+_SESSION_POOL_CAP = 4
+
+
+def _pool_put(key: int, session) -> None:
+    """Insert into the bounded pool, evicting the oldest entry at capacity."""
+    if len(_SESSION_POOL) >= _SESSION_POOL_CAP:
+        _oldest = next(iter(_SESSION_POOL))
+        try:
+            _SESSION_POOL.pop(_oldest).close()
+        except Exception:
+            pass
+    _SESSION_POOL[key] = session
 _STRENGTHEN_ROUNDS = 4  # CTI-cube negation rounds before giving up
 
 
@@ -282,35 +338,71 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
     query, so a reachable s makes the pair a genuine counterexample);
     unreachable cubes are blocked until the query is UNSAT (proved).
     """
-    base = smt_encode.solve_smt_transition_base(
-        operand, cond_pred, init, transitions, mem_transitions, widths,
-        memories, functions=blackboxes, assumes=assumes)
-    step = smt_encode.solve_smt_transition_step(
-        operand, cond_pred, init, transitions, mem_transitions, widths,
-        memories, functions=blackboxes, assumes=assumes)
+    # One incremental session per property: the T preamble (declarations,
+    # transitions, assumptions) is sent once; base/step/blocking iterations
+    # are push/check/pop cycles over it.
+    decls, preamble_asserts, env, primed, primed_mem = smt_encode._transition_common(
+        transitions, mem_transitions, widths, memories, blackboxes, assumes)
+    from isir.verification.sat_gate.smt_incremental import SmtSession
+    logic = "QF_AUFBV" if blackboxes else "QF_ABV"
+    session = SmtSession(decls + preamble_asserts, logic=logic)
+    try:
+        base = session.check(smt_encode._transition_query_asserts(
+            operand, cond_pred, init, widths, memories, env, primed,
+            primed_mem, blackboxes, None, base=True))
+        step = session.check(smt_encode._transition_query_asserts(
+            operand, cond_pred, init, widths, memories, env, primed,
+            primed_mem, blackboxes, None, base=False))
+        _session = session
+        _env, _primed = env, primed
+    except Exception:
+        session.close()
+        _session = None
     logger.info("SMT MC (transition): '%s' base=%s step=%s", prop_name, base, step)
     if base == "sat":
+        if _session is not None:
+            _session.close()
         return {"status": "counterexample", "counterexample_trace": None,
                 "details": {"engine": "sat"}, "error": "Counterexample found (SAT at init)"}
     if base != "unsat":
+        if _session is not None:
+            _session.close()
         logger.info("SMT MC: '%s' falls back with base='%s' step='%s'.", prop_name, base, step)
         return None
     if step == "unsat":
+        if _session is not None:
+            _session.close()
         return {"status": "proved", "counterexample_trace": None,
                 "details": {"engine": "sat"}, "error": None}
     if step != "sat":
+        if _session is not None:
+            _session.close()
         logger.info("SMT MC: '%s' falls back with base='%s' step='%s'.", prop_name, base, step)
         return None
     blocked = []
     for _ in range(16):
-        status, s_state, s_prime = smt_encode.solve_smt_transition_step_model(
-            operand, cond_pred, init, transitions, mem_transitions, widths,
-            memories, functions=blackboxes, assumes=assumes, blocked_cubes=blocked)
+        if _session is not None:
+            names = {n: v for n, v in env.items()}
+            names.update({n + "'": v for n, v in primed.items()})
+            status, s_state = _session.model(
+                smt_encode._transition_query_asserts(
+                    operand, cond_pred, init, widths, memories, _env, _primed,
+                    primed_mem, blackboxes, blocked, base=False),
+                {**{n: n for n in _env}, **{n + "'": v for n, v in _primed.items()}})
+            s_prime = dict(s_state or {})
+        else:
+            status, s_state, s_prime = smt_encode.solve_smt_transition_step_model(
+                operand, cond_pred, init, transitions, mem_transitions, widths,
+                memories, functions=blackboxes, assumes=assumes, blocked_cubes=blocked)
         if status == "unsat":
+            if _session is not None:
+                _session.close()
             logger.info("SMT MC (transition): '%s' proved via CTI blocking.", prop_name)
             return {"status": "proved", "counterexample_trace": None,
                     "details": {"engine": "sat", "cti_blocking": True}, "error": None}
         if status != "sat" or not s_state or not s_prime:
+            if _session is not None:
+                _session.close()
             logger.info("SMT MC: '%s' has an unresolved transition CTI; falling back.", prop_name)
             return None
         _log_cti(prop_name, "sat", s_state, s_prime, None, None)
@@ -320,21 +412,28 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
         probe = smt_encode.solve_smt_reachability(
             init, transitions, widths, pred, 8, functions=blackboxes, assumes=assumes)
         if probe == "sat":
+            if _session is not None:
+                _session.close()
             logger.info("SMT MC (transition): '%s' falsified (reachable transition CTI).", prop_name)
             return {"status": "counterexample",
                     "counterexample_trace": "cti-reachable",
                     "details": {"engine": "sat"},
                     "error": "Counterexample found (transition CTI reachable)"}
         if probe != "unsat":
+            if _session is not None:
+                _session.close()
             logger.info("SMT MC: '%s' has an unresolved transition CTI; falling back.", prop_name)
             return None
         blocked.append(cube)
+    if _session is not None:
+        _session.close()
     logger.info("SMT MC: '%s' has an unresolved transition CTI; falling back.", prop_name)
     return None
 
 
 def _attempt_strengthening(init, transitions, mem_transitions, widths, memories,
-                           operand, blackboxes, assumes, prop_name):
+                           operand, blackboxes, assumes, prop_name,
+                           session=None, env=None, primed=None):
     """Iteratively negate unreachable CTI cubes and re-run induction.
 
     Returns the list of added strengthening predicates when the strengthened
@@ -347,7 +446,14 @@ def _attempt_strengthening(init, transitions, mem_transitions, widths, memories,
         conj = conjuncts[0]
         for c in conjuncts[1:]:
             conj = f"(and {conj} {c})"
-        if memories:
+        if session is not None:
+            base = session.check(smt_encode._always_query_asserts(
+                conj, init, widths, memories, env, primed,
+                functions=blackboxes, base=True))
+            step = session.check(smt_encode._always_query_asserts(
+                conj, init, widths, memories, env, primed,
+                functions=blackboxes, base=False))
+        elif memories:
             base = _base_entail_memory(init, conj, widths, memories,
                                        functions=blackboxes, assumes=assumes)
             step = smt_encode.solve_smt_ind_step_with_memory(
@@ -489,8 +595,34 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
             init, transitions, mem_transitions, widths, memories,
             blackboxes, assumes)
 
+    # Incremental reuse across properties: the T preamble (declarations +
+    # transitions + directive assumptions) is identical for every property of
+    # a design, so one pooled z3 session serves all of them, each property
+    # inside its own push/pop scope.  Falls back to the one-shot solvers if
+    # the session cannot start.
+    _always_session = None
     try:
-        if memories:
+        from isir.verification.sat_gate.smt_incremental import SmtSession as _SmtSession
+        decls, pre_asserts, env, primed = smt_encode._always_common(
+            transitions, mem_transitions, widths, memories,
+            functions=blackboxes, assumes=assumes)
+        logic = "QF_AUFBV" if blackboxes else "QF_ABV"
+        _key = hash("\n".join(decls + pre_asserts) + logic)
+        _always_session = _SESSION_POOL.get(_key)
+        if _always_session is None:
+            _always_session = _SmtSession(decls + pre_asserts, logic=logic)
+            _pool_put(_key, _always_session)
+    except Exception:
+        _always_session = None
+    try:
+        if _always_session is not None:
+            base = _always_session.check(smt_encode._always_query_asserts(
+                operand, init, widths, memories, env, primed,
+                functions=blackboxes, base=True))
+            step = _always_session.check(smt_encode._always_query_asserts(
+                operand, init, widths, memories, env, primed,
+                functions=blackboxes, base=False))
+        elif memories:
             base = _base_entail_memory(init, operand, widths, memories,
                                        functions=blackboxes, assumes=assumes)
             step = smt_encode.solve_smt_ind_step_with_memory(
@@ -523,7 +655,10 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
         reachable, replay_ok = _resolve_cti_memory(
             init, transitions, mem_transitions, widths, memories, operand,
             prop_name=prop_name, probe_k=_CTI_PROBE_K, functions=blackboxes,
-            assumes=assumes)
+            assumes=assumes,
+            session=_always_session if _always_session is not None else None,
+            env=env if _always_session is not None else None,
+            primed=primed if _always_session is not None else None)
         if reachable is None:
             logger.info(
                 "SMT MC: '%s' is an inductive invariant (all memory CTI models "
@@ -538,7 +673,10 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
                     "details": details, "error": "Counterexample found (CTI + composed replay)"}
         strengthening = _attempt_strengthening(
             init, transitions, mem_transitions, widths, memories, operand,
-            blackboxes, assumes, prop_name)
+            blackboxes, assumes, prop_name,
+            session=_always_session if _always_session is not None else None,
+            env=env if _always_session is not None else None,
+            primed=primed if _always_session is not None else None)
         if strengthening:
             logger.info(
                 "SMT MC: '%s' proved after strengthening with %d unreachable-CTI "
@@ -558,8 +696,11 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
         _log_cti(prop_name, *smt_encode.solve_smt_ind_step_model(
             operand, transitions, widths, functions=blackboxes,
             assumes=assumes) + (None, None))
-        reachable, replay_ok = resolve_cti(init, transitions, widths, operand, 8,
-                                           functions=blackboxes, assumes=assumes)
+        reachable, replay_ok = resolve_cti(
+            init, transitions, widths, operand, 8,
+            functions=blackboxes, assumes=assumes,
+            session=_always_session, env=env if _always_session is not None else None,
+            primed=primed if _always_session is not None else None)
         if reachable is None:
             logger.info(
                 "SMT MC: '%s' is an inductive invariant (all CTI models were "
@@ -574,7 +715,10 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
                     "details": details, "error": "Counterexample found (CTI + composed replay)"}
         strengthening = _attempt_strengthening(
             init, transitions, mem_transitions, widths, memories, operand,
-            blackboxes, assumes, prop_name)
+            blackboxes, assumes, prop_name,
+            session=_always_session if _always_session is not None else None,
+            env=env if _always_session is not None else None,
+            primed=primed if _always_session is not None else None)
         if strengthening:
             logger.info(
                 "SMT MC: '%s' proved after strengthening with %d unreachable-CTI "

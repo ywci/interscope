@@ -33,6 +33,35 @@ class BitBlaster:
         self.cnf = CNF()
         self.symbols = SymbolTable(cnf=self.cnf)
 
+    def copy(self) -> "BitBlaster":
+        """Deep copy whose symbol table still resolves interned names to their
+        ORIGINAL variable ranges: additional gates can be added to the copy
+        without re-encoding the shared fragment (incremental reuse)."""
+        new = BitBlaster()
+        new.cnf.clauses = [list(c) for c in self.cnf.clauses]
+        new.cnf.next_var = self.cnf.next_var
+        new.symbols = SymbolTable(cnf=new.cnf)
+        new.symbols._base = dict(self.symbols._base)
+        new.symbols._var_to_sym = dict(self.symbols._var_to_sym)
+        return new
+
+    def serialize(self) -> dict:
+        return {
+            "clauses": [list(c) for c in self.cnf.clauses],
+            "next_var": self.cnf.next_var,
+            "base": dict(self.symbols._base),
+            "var_to_sym": dict(self.symbols._var_to_sym),
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict) -> "BitBlaster":
+        new = cls()
+        new.cnf.clauses = [list(c) for c in data["clauses"]]
+        new.cnf.next_var = data["next_var"]
+        new.symbols._base = dict(data["base"])
+        new.symbols._var_to_sym = dict(data["var_to_sym"])
+        return new
+
     def gate_and(self, out: int, a: int, b: int) -> None:
         # c ↔ a ∧ b : (¬c∨a)(¬c∨b)(c∨¬a∨¬b)
         self.cnf.add([-out, a])
