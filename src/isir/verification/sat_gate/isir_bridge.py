@@ -42,6 +42,12 @@ def widths_of(spec_module) -> Dict[str, int]:
         name = r.get("name") if isinstance(r, dict) else getattr(r, "name", None)
         if name:
             widths[name] = 1  # reset signals are 1-bit
+    # Outputs may be referenced by port_map-wired component logic; include
+    # their widths for SMT predicate encoding.
+    for o in getattr(spec_module, "outputs", []) or []:
+        w = _extract_width(getattr(o, "data_type", "") or "")
+        if w is not None:
+            widths[getattr(o, "name", "")] = w
     return widths
 
 

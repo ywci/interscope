@@ -680,6 +680,11 @@ def _transition_common(transitions, mem_transitions, widths, memories,
     design-level preamble shared by every transition query."""
     env = {n: n for n in widths}
     primed = {n: n + "n" for n in widths}
+    # Memory names are separate SMT arrays (declared below) but must also be
+    # resolvable through env/primed so mem_read/mem_write terms don't KeyError.
+    for _m in (memories or {}):
+        env[_m] = _m
+        primed[_m] = _m + "n"
     decls = []
     for n, w in widths.items():
         decls.append(f"(declare-const {n} (_ BitVec {w}))")

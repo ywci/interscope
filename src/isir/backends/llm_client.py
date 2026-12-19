@@ -15,7 +15,10 @@ logger = get_logger(__name__)
 
 try:
     from openai import OpenAI
-    import httpx
+    try:
+        import httpx2 as httpx  # openai>=3 expects httpx2.Timeout
+    except ImportError:
+        import httpx
     HAS_OPENAI = True
 except ImportError:
     HAS_OPENAI = False

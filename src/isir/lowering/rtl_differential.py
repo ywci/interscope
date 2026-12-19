@@ -40,9 +40,10 @@ def _capitalize(name: str) -> str:
 
 # Operators the LONG path (koika_to_rtl._has_unsupported_ops) silently drops.
 _LONG_PATH_UNSUPPORTED = ("mem_read", "mem_write", "slice", "mul", "div", "mod", "ashr")
+_DIFF_PATH_EXTRA_OPS = ("mem_write", "slice", "mod")
 
 
-def _long_path_skips(spec: SpecModule) -> List[str]:
+def _long_path_skips(spec: SpecModule, diff_ops: bool = False) -> List[str]:
     """Return the operators present in any rule/condition that the long path drops."""
     from isir.utils.expr import parse_sexpr, unfold_user_functions
 
@@ -52,7 +53,8 @@ def _long_path_skips(spec: SpecModule) -> List[str]:
     def walk(e):
         if isinstance(e, list):
             if e and e[0] in _LONG_PATH_UNSUPPORTED:
-                found.add(e[0])
+                if not (diff_ops and e[0] in _DIFF_PATH_EXTRA_OPS):
+                    found.add(e[0])
             for a in e[1:]:
                 walk(a)
 
@@ -145,22 +147,22 @@ def _generate_testbench(spec: SpecModule, short_module: str, long_module: str,
         lines.append(f"  reg [{w - 1}:0] prev_{short} = 0;" if w > 1 else f"  reg prev_{short} = 0;")
 
     lines.append(f"  {short_module} short_path(.{clk}({clk}), .{short_rst}(short_rst){short_ports});")
-    lines.append(f"  {long_module} long_path(.{clk}({clk}), .{long_rst}(long_rst){long_ports});")
+    lines.append(f"  {long_module} long_path(.clk({clk}), .{long_rst}(long_rst){long_ports});")
     lines.append(f"  always #5 {clk} = ~{clk};")
 
     lines.append("  integer cyc;")
     lines.append("  initial begin")
     lines.append("    reset_active = 1;")
-    lines.append("    repeat (2) @(posedge clk);")
+    lines.append(f"    repeat (2) @(posedge {clk});")
     lines.append("    reset_active = 0;")
-    lines.append("    @(negedge clk);")  # settle at negedge (NBA settled, no posedge race)
+    lines.append(f"    @(negedge {clk});")  # settle at negedge (NBA settled, no posedge race)
     lines.append("    for (cyc = 0; cyc < CYCLES; cyc = cyc + 1) begin")
     for i in inputs:
         w = _width_of(i.data_type)
         val = rng.getrandbits(w)
         lines.append(f"      {_drv(i.name)} = {w}'d{val};")
-    lines.append("      @(posedge clk);")
-    lines.append("      @(negedge clk);")  # let non-blocking updates settle
+    lines.append(f"      @(posedge {clk});")
+    lines.append(f"      @(negedge {clk});")  # let non-blocking updates settle
     for short, long in states:
         lines.append(f"      if (short_path.{short} !== long_path.{long}) begin")
         lines.append(f"        $display(\"DIVERGE|%0d|{short}|%0d|%0d\", cyc, short_path.{short}, long_path.{long});")
@@ -197,7 +199,7 @@ def diff_design(spec: SpecModule, short_dir: Path, long_dir: Path,
     short_dir.mkdir(parents=True, exist_ok=True)
     long_dir.mkdir(parents=True, exist_ok=True)
 
-    skipped = _long_path_skips(spec)
+    skipped = _long_path_skips(spec, diff_ops=True)
     if skipped:
         return DiffResult(design=design, status="long_path_unsupported",
                           message=f"long path drops: {', '.join(skipped)}")
@@ -210,7 +212,7 @@ def diff_design(spec: SpecModule, short_dir: Path, long_dir: Path,
 
     # Long path (Kōika → RTL).
     try:
-        koika_rtl_convert(spec, long_dir)
+        koika_rtl_convert(spec, long_dir, diff_ops=True)
     except Exception as e:
         return DiffResult(design=design, status="error", message=f"long-path emit failed: {e}")
 

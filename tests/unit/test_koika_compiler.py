@@ -146,3 +146,21 @@ def test_widened_write_clamps_to_register_width():
     # renders as a wrapping 16-bit literal (`|16`d131072|`), so the sum is
     # well-sorted against the 16-bit register write.
     assert "(read0(Reg_X) + |16`d131072|)" in out
+
+
+def test_diff_ops_enables_slice_and_mod_lowering():
+    """diff_ops relaxes the long-path gate for slice/mod and lowers them."""
+    from isir.lowering.koika_to_rtl import (
+        _has_unsupported_ops, _coq_bits_expr, _reg_ctor,
+    )
+    from isir.utils.expr import parse_sexpr
+    e = parse_sexpr("(slice (read x) 7 0)")
+    assert _has_unsupported_ops(e)
+    assert not _has_unsupported_ops(e, diff_ops=True)
+    out = _coq_bits_expr(e, {_reg_ctor("x"): 8}, 4)
+    assert "read0(Reg_X)" in out and ":+" in out
+    m = parse_sexpr("(mod (read x) 16)")
+    assert _has_unsupported_ops(m)
+    assert not _has_unsupported_ops(m, diff_ops=True)
+    out2 = _coq_bits_expr(m, {_reg_ctor("x"): 8}, 4)
+    assert "read0(Reg_X)" in out2

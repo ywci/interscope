@@ -180,6 +180,25 @@ def convert(spec_module: isir.SpecModule) -> asserts.AssertModule:
 )
 )
 
+    # Emit assumed invariants (lift_properties: invariant) as SVA assumptions so
+    # the sby model-checking path enforces them, matching the Koika Axiom path.
+    for inv in getattr(spec_module, "invariants", []) or []:
+        if isinstance(inv, dict):
+            assumed = bool(inv.get("assumed", False))
+            iname = inv.get("name", "assumed_invariant")
+            iop = inv.get("operand", "true")
+        else:
+            assumed = bool(getattr(inv, "assumed", False))
+            iname = getattr(inv, "name", "assumed_invariant")
+            iop = getattr(inv, "operand", "true")
+        if not assumed:
+            continue
+        assumptions.append(asserts.AssertAssumeOp(
+            condition=_expr_to_string(iop),
+            clock=default_clock_op.clock_name if default_clock_op else None,
+            reset=default_reset_op.reset_condition if default_reset_op else None,
+            label=f"assumed_{iname}"))
+
     # Assemble the AssertModule
     return asserts.AssertModule(
         name=f"{spec_module.name}_assertions",

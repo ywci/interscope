@@ -189,7 +189,7 @@ def _rtl_signal_map(spec_module) -> tuple:
     for rst in getattr(spec_module, "resets", []):
         if isinstance(rst, dict) and rst.get("name"):
             rst_name = rst["name"]
-            signal_map[rst_name] = f"{rst_name}_n"
+            signal_map[rst_name] = rst_name if rst_name.endswith("_n") else f"{rst_name}_n"
             if rst.get("polarity") == "active_high":
                 reset_inverted = True
     return signal_map, reset_inverted

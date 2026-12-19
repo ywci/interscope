@@ -212,3 +212,36 @@ def test_assert_to_ovl_unsupported_sequence():
     assert_mod.sequences = [seq_op]
     with pytest.raises(NotImplementedError, match="OVL backend does not support"):
         assert_to_verilog_ovl.convert(assert_mod)
+
+
+def test_isir_to_assert_emits_assumed_invariants():
+    """assumed invariants become SVA assumptions (matching the Koika Axiom path);
+    non-assumed invariants are not emitted as assumptions."""
+    spec_mod = create_test_spec_module()
+    spec_mod.invariants.append({"name": "widened", "operand": "(le (read count) 3)",
+                                "assumed": True})
+    spec_mod.invariants.append({"name": "provable", "operand": "(le (read count) 7)",
+                                "assumed": False})
+    assert_mod = isir_to_assert.convert(spec_mod)
+    labels = [a.label for a in assert_mod.assumptions]
+    assert "assumed_widened" in labels
+    assert not any("provable" in (l or "") for l in labels)
+
+
+def test_rtl_signal_map_keeps_existing_n_reset_suffix():
+    """A reset already named rst_n must not become rst_n_n in the bind map."""
+    from isir.cli.verify import _rtl_signal_map
+    spec_mod = create_test_spec_module()
+    spec_mod.resets[0]["name"] = "rst_n"
+    signal_map, inverted = _rtl_signal_map(spec_mod)
+    assert signal_map["rst_n"] == "rst_n"
+    assert inverted is True
+
+
+def test_verify_direct_tb_uses_spec_clock_name_and_no_trailing_comma():
+    from isir.lowering.verify_direct import _tb
+    spec_mod = create_test_spec_module()
+    spec_mod.clocks[0]["name"] = "clock"
+    tb = _tb(spec_mod, [], 2)
+    assert "@(posedge clock)" in tb and "posedge clk" not in tb
+    assert "dut(.clock(clock), .rst(rst));" in tb

@@ -38,7 +38,8 @@ def convert(
     spec_module: isir.SpecModule,
     output_dir: Path,
     koika_path: Optional[str] = None,
-    keep_temp: bool = False
+    keep_temp: bool = False,
+    diff_ops: bool = False
 ) -> rtl.RTLModuleContainer:
     """Lower a SpecModule to Verilog RTL. External inputs are internalized and exposed."""
     output_dir = Path(output_dir).resolve()
@@ -66,7 +67,7 @@ def convert(
     # 1. Generate Coq file (no external inputs, problematic actions skipped)
     coq_file = output_dir / f"{design_name}.v"
     logger.info("Generating Kōika Coq file for '%s'", design_name)
-    coq_code = _generate_coq_design(internal_spec, params)
+    coq_code = _generate_coq_design(internal_spec, params, diff_ops=diff_ops)
     coq_file.write_text(coq_code, encoding="utf-8")
 
     # 2. Locate (or build) the Kōika Coq library
@@ -163,13 +164,22 @@ def convert(
         modified_verilog = re.sub(module_pattern, r"\1" + ports_str, modified_verilog)
 
     if input_assigns:
-        # Add the continuous assignments after the module declaration (before
-        # the first always block).
-        modified_verilog = re.sub(
-            r"(module\s+\w+\s*\([^)]*\)\s*;)\n",
-            r"\1\n" + "\n".join(input_assigns) + "\n",
-            modified_verilog, count=1
-)
+        # Place continuous input assignments AFTER the wire declarations
+        # (immediately before the first always block).  Inserting them right
+        # after the module header referenced wires before their declaration
+        # (iverilog: "Net Reg_X is not defined in this context").
+        _always_idx = modified_verilog.find("always @")
+        if _always_idx != -1:
+            modified_verilog = (
+                modified_verilog[:_always_idx] + "\n".join(input_assigns) + "\n"
+                + modified_verilog[_always_idx:]
+            )
+        else:
+            modified_verilog = re.sub(
+                r"(module\s+\w+\s*\([^)]*\)\s*;)\n",
+                r"\1\n" + "\n".join(input_assigns) + "\n",
+                modified_verilog, count=1
+            )
 
     # Add suppression for initialization layouts and format limits
     lint_suppression = "/* verilator lint_off PROCASSINIT */\n"
@@ -408,16 +418,18 @@ def _resolve_type(type_spec: str, params: Dict[str, int]) -> str:
     return result
 
 
-def _has_unsupported_ops(expr: Any) -> bool:
+def _has_unsupported_ops(expr: Any, diff_ops: bool = False) -> bool:
     """Return True if the expression contains operators that cannot be lowered."""
     if isinstance(expr, list) and len(expr) > 0:
         op = expr[0]
-        if op in ("mem_read", "mem_write", "slice", "mul", "mul_full", "div", "mod", "ashr"):
+        if op in ("mem_read", "mul", "mul_full", "div", "ashr"):
+            return True
+        if not diff_ops and op in ("mem_write", "slice", "mod"):
             return True
         if op in _MULTIARG_BLACKBOXES:
             return True
         for arg in expr[1:]:
-            if _has_unsupported_ops(arg):
+            if _has_unsupported_ops(arg, diff_ops=diff_ops):
                 return True
     return False
 
@@ -434,7 +446,7 @@ def _collect_reads(expr: Any, acc: Optional[set] = None) -> set:
     return acc
 
 
-def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int]) -> str:
+def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], diff_ops: bool = False) -> str:
     registers = [s for s in spec_module.state_ops if s.kind == "register"]
 
     functions = getattr(spec_module, "functions", None) or []
@@ -470,7 +482,7 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int]) -
             cond_parsed = parse_sexpr(condition)
         except ExprError:
             cond_parsed = None
-        if cond_parsed is not None and _has_unsupported_ops(cond_parsed):
+        if cond_parsed is not None and _has_unsupported_ops(cond_parsed, diff_ops=diff_ops):
             logger.warning(
                 "MC design: dropping rule '%s' — condition uses unsupported op '%s'. "
                 "The model checker runs on a REDUCED design.",
@@ -488,7 +500,7 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int]) -
                     expr_val = parse_sexpr(unfold_user_functions(parsed[2], functions))
                     # Skip memory ops and unsupported arithmetic AFTER inlining, so
                     # an unsupported op inside a user-function body is also caught.
-                    if _has_unsupported_ops(expr_val):
+                    if _has_unsupported_ops(expr_val, diff_ops=diff_ops):
                         logger.warning(
                             "MC design: dropping write to '%s' in rule '%s' — "
                             "unsupported op '%s'. The model checker runs on a REDUCED design.",
@@ -827,6 +839,39 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
                 "context — unsupported by the Kōika DSL (use the sat route)")
         call = f"extcall {_capitalize(op)}({arg_coq})"
         return f"zeroExtend({call}, {current_width})" if rw < current_width else call
+
+    elif op == 'slice':
+        if len(args) != 3:
+            raise ExprError(f"slice expects 3 args, got {len(args)}")
+        try:
+            hi = int(args[1]); lo = int(args[2])
+        except (TypeError, ValueError):
+            raise ExprError(f"slice bounds must be integer literals: {args[1:]}")
+        w = hi - lo + 1
+        if w <= 0:
+            raise ExprError(f"invalid slice width {w}")
+        src_w = _infer_expr_width(args[0], reg_widths)
+        src = _coq_bits_expr(args[0], reg_widths, src_w)
+        off = _coq_bits_expr(lo, reg_widths, max(1, (src_w - 1).bit_length()))
+        if w < current_width:
+            return f"zeroExtend(({src} [ {off} :+ {w} ]), {current_width})"
+        if w == current_width:
+            return f"({src} [ {off} :+ {w} ])"
+        return f"({src} [ {off} :+ {current_width} ])"
+
+    elif op == 'mod':
+        if len(args) == 2 and isinstance(args[1], int) and args[1] > 0 and (args[1] & (args[1] - 1)) == 0:
+            m = int(args[1]); w = max(1, m.bit_length() - 1)
+            src_w = _infer_expr_width(args[0], reg_widths)
+            src = _coq_bits_expr(args[0], reg_widths, src_w)
+            off = _coq_bits_expr(0, reg_widths, max(1, (src_w - 1).bit_length()))
+            res = f"({src} [ {off} :+ {w} ])"
+            if w < current_width:
+                return f"zeroExtend({res}, {current_width})"
+            if w == current_width:
+                return res
+            return f"({src} [ {off} :+ {current_width} ])"
+        raise ExprError(f"Unsupported mod divisor: {args[1:]}")
 
     elif op in ('slice', 'mul', 'mul_full'):
         raise ExprError(f"Unsupported operator (should have been skipped): {op}")

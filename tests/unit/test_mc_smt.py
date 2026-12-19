@@ -779,3 +779,23 @@ def test_transition_property_smt_falsifies():
     mod = _transition_spec("(eq (read done) false)")
     res = run_smt_mc(mod, "t_prop")
     assert res is not None and res["status"] == "counterexample", res
+
+
+def test_transition_memory_operand_encodes_without_keyerror():
+    """A transition operand reading a memory reaches the two-state encoder:
+    memories resolve through env/primed (no KeyError), yielding a verdict."""
+    mod = isir.SpecModule(name="memtrans")
+    mod.state_ops.append(isir.SpecStateOp(state_name="wptr", kind="register",
+                                          data_type="bits<4>", initial=0))
+    mod.state_ops.append(isir.SpecStateOp(
+        state_name="m", kind="memory",
+        data_type={"type": "memory", "elem": "bits<8>", "depth": 16}))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="push", condition="(lt (read wptr) 15)",
+        actions=["(write wptr (add (read wptr) 1))", "(mem_write m (read wptr) 255)"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="t", kind="transition",
+        expression={"kind": "transition", "rule": "push",
+                    "operand": "(eq (mem_read m (prev wptr)) 255)"}))
+    res = run_smt_mc(mod, "t")
+    assert res is not None and res["status"] in ("proved", "counterexample")
