@@ -126,12 +126,19 @@ def initial_state(spec: SpecModule) -> Tuple[Dict[str, Any], Dict[str, Dict[int,
 
 
 def reference_trace(spec: SpecModule, cycles: int, seed: int = 0,
-                    inputs_seq: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """Simulate `cycles` cycles; returns the state dict after each cycle."""
+                    inputs_seq: Optional[List[Dict[str, Any]]] = None,
+                    collect_memories: bool = False):
+    """Simulate `cycles` cycles; returns the state dict after each cycle.
+
+    With collect_memories=True returns (trace, memory_trace), where each
+    memory_trace entry maps memory name -> {address: value} (sparse, zeros are
+    implicit). Existing callers get the original list return.
+    """
     import random
     rng = random.Random(seed)
     state, memories = initial_state(spec)
     trace = []
+    memory_trace: List[Dict[str, Dict[int, Any]]] = []
     for _ in range(cycles):
         if inputs_seq is not None:
             inputs = inputs_seq.pop(0) if inputs_seq else {i.name: 0 for i in spec.inputs}
@@ -139,4 +146,8 @@ def reference_trace(spec: SpecModule, cycles: int, seed: int = 0,
             inputs = {i.name: rng.getrandbits(_width_of(i.data_type)) for i in spec.inputs}
         state, memories = reference_step(spec, state, inputs, memories)
         trace.append(dict(state))
+        if collect_memories:
+            memory_trace.append({m: dict(v) for m, v in memories.items()})
+    if collect_memories:
+        return trace, memory_trace
     return trace

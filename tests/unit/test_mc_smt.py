@@ -799,3 +799,77 @@ def test_transition_memory_operand_encodes_without_keyerror():
                     "operand": "(eq (mem_read m (prev wptr)) 255)"}))
     res = run_smt_mc(mod, "t")
     assert res is not None and res["status"] in ("proved", "counterexample")
+
+
+def test_widths_of_includes_outputs():
+    from isir.verification.sat_gate.isir_bridge import widths_of
+    mod = isir.SpecModule(name="outw")
+    mod.outputs.append(isir.Interface(name="y", direction="output",
+                                      data_type="bits<8>"))
+    assert widths_of(mod).get("y") == 8
+
+
+def test_always_base_memory_is_zero_initialized():
+    """The incremental always-query BASE must constrain initial memories to the
+    zero-filled array (matching _base_entail_memory); otherwise an invariant
+    about untouched memory cells is falsely falsified at the initial state."""
+    mod = isir.SpecModule(name="meminit")
+    mod.state_ops.append(isir.SpecStateOp(state_name="w", kind="register",
+                                          data_type="bits<4>", initial=0))
+    mod.state_ops.append(isir.SpecStateOp(
+        state_name="m", kind="memory",
+        data_type={"type": "memory", "elem": "bits<8>", "depth": 4}))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="tick", condition="(lt (read w) 3)",
+        actions=["(write w (add (read w) 1))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="p", kind="safety",
+        expression={"kind": "always", "operand": "(eq (mem_read m 0) 0)"}))
+    res = run_smt_mc(mod, "p")
+    assert res is not None and res["status"] == "proved"
+
+
+def test_transition_base_memory_is_zero_initialized():
+    """The transition BASE query must constrain initial memories to the
+    zero-filled array (before the fix it returned 'SAT at init')."""
+    mod = isir.SpecModule(name="memtr")
+    mod.state_ops.append(isir.SpecStateOp(state_name="idx", kind="register",
+                                          data_type="bits<2>", initial=0))
+    mod.state_ops.append(isir.SpecStateOp(state_name="m", kind="memory",
+                                          data_type="memory(bits<8>, 4)"))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="tick", condition="true",
+        actions=["(write idx (add (read idx) 1))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="t_prop", kind="transition",
+        expression={"kind": "transition", "rule": "tick",
+                    "operand": "(eq (mem_read m (prev idx)) 0)"}))
+    res = run_smt_mc(mod, "t_prop")
+    # Sound outcomes: either falls back (unresolved CTI) or, if it reports a
+    # counterexample, it must not be the spurious "SAT at init".
+    assert res is None or res["error"] != "Counterexample found (SAT at init)"
+
+
+def test_transition_memory_property_proves():
+    """fifo.read_returns_stored_data: a mem_read transition operand needs the
+    memories kwarg in the transition terms and the memory-aware probe."""
+    from pathlib import Path
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    spec = convert_ast_to_isir_module(
+        parse_isir(Path("examples/fifo/fifo.isir")).module)
+    res = run_smt_mc(spec, "read_returns_stored_data")
+    assert res is not None and res["status"] == "proved", res
+
+
+def test_transition_property_base_requires_rule_condition():
+    """The scoped rule's condition belongs in the transition BASE query:
+    without it, fifo.write_increments was falsely falsified at init by a
+    transition of another (unconditional) rule."""
+    from pathlib import Path
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    spec = convert_ast_to_isir_module(
+        parse_isir(Path("examples/fifo/fifo.isir")).module)
+    res = run_smt_mc(spec, "write_increments")
+    assert res is not None and res["status"] == "proved", res

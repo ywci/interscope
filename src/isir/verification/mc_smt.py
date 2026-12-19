@@ -111,10 +111,16 @@ def _resolve_cti_memory(init, transitions, mem_transitions, widths, memories,
     blocked = []
     for _ in range(4):
         if session is not None:
-            from isir.verification.sat_gate.smt_encode import _collect_mem_selects
+            from isir.verification.sat_gate.smt_encode import (
+                _collect_mem_selects, sexpr_render,
+            )
             pairs: list = []
             for text in ([inv_pred] + list(transitions.values()) + list(mem_transitions.values())):
-                for pair in _collect_mem_selects(text, memories):
+                for _mem, _idx in _collect_mem_selects(text, memories):
+                    # Normalize an index expression to its rendered string so
+                    # (mem, idx) is hashable/naming-stable (symbolic indexes
+                    # are lists, not atoms).
+                    pair = (_mem, sexpr_render(_idx))
                     if pair not in pairs:
                         pairs.append(pair)
             names = {n: env[n] for n in env}
@@ -125,11 +131,26 @@ def _resolve_cti_memory(init, transitions, mem_transitions, widths, memories,
                 pri = f"(select {primed[mem]} {smt_encode._term_at_width(idx, addr_w, widths, primed, memories=memories, functions=functions)})"
                 names[f"{mem}@{idx}"] = cur
                 names[f"{mem}@{idx}'"] = pri
-            status, vals = session.model(
-                smt_encode._always_query_asserts(
-                    inv_pred, init, widths, memories, env, primed,
-                    functions=functions, base=False),
-                names)
+            _asserts = smt_encode._always_query_asserts(
+                inv_pred, init, widths, memories, env, primed,
+                functions=functions, base=False)
+            # Block the previously tried (unreachable) CTI cubes so the
+            # session re-solves for a different candidate; without this the
+            # same model comes back every round.
+            for _bstate, _bmem in blocked:
+                _parts = [smt_encode._pred(f"(eq (read {n}) {v})", widths, env,
+                                           memories=memories, functions=functions)
+                          for n, v in sorted(_bstate.items())]
+                _parts += [smt_encode._pred(f"(eq (mem_read {m} {idx}) {v})",
+                                            widths, env, memories=memories,
+                                            functions=functions)
+                           for (m, idx), v in sorted(_bmem.items())]
+                if _parts:
+                    _conj = _parts[0]
+                    for _p in _parts[1:]:
+                        _conj = f"(and {_conj} {_p})"
+                    _asserts.append(f"(assert (not {_conj}))")
+            status, vals = session.model(_asserts, names)
             if status == "unsat":
                 return None, False  # blocked ind-step UNSAT -> inductive
             if status != "sat" or not vals:
@@ -332,7 +353,7 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
                            blackboxes, assumes):
     """Two-state SMT model checking for transition-kind properties.
 
-    BASE: init(s) AND T(s,s') AND NOT operand[read->s', prev->s].
+    BASE: init(s) AND cond(s) AND T(s,s') AND NOT operand[read->s', prev->s].
     STEP: cond(s) AND T(s,s') AND NOT operand[read->s', prev->s].
     A SAT step model's s-cube is reachability-probed (T is asserted in the
     query, so a reachable s makes the pair a genuine counterexample);
@@ -346,6 +367,7 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
     from isir.verification.sat_gate.smt_incremental import SmtSession
     logic = "QF_AUFBV" if blackboxes else "QF_ABV"
     session = SmtSession(decls + preamble_asserts, logic=logic)
+    base = step = "unknown"
     try:
         base = session.check(smt_encode._transition_query_asserts(
             operand, cond_pred, init, widths, memories, env, primed,
@@ -355,7 +377,9 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
             primed_mem, blackboxes, None, base=False))
         _session = session
         _env, _primed = env, primed
-    except Exception:
+    except Exception as e:
+        logger.warning("SMT MC (transition): session query failed for '%s': %s",
+                       prop_name, e)
         session.close()
         _session = None
     logger.info("SMT MC (transition): '%s' base=%s step=%s", prop_name, base, step)
@@ -381,15 +405,52 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
         return None
     blocked = []
     for _ in range(16):
+        s_mem = {}
         if _session is not None:
             names = {n: v for n, v in env.items()}
             names.update({n + "'": v for n, v in primed.items()})
-            status, s_state = _session.model(
+            # Memory observations of the CTI: the always path resolves its
+            # memory CTIs by including the (mem, select-term) values in the
+            # cube; the transition path must do the same or a memory-dependent
+            # CTI looks reachable from its register cube alone.
+            _mempairs: list = []
+            if memories:
+                from isir.verification.sat_gate.smt_encode import (
+                    _collect_mem_selects, sexpr_render,
+                )
+                _mrg = dict(env)
+                _mrg.update({f"__primed_{n}": v for n, v in primed.items()})
+                for _m in memories:
+                    _mrg[f"__primed_{_m}"] = primed_mem[_m]
+                _texts = [smt_encode._rewrite_transition_operand(operand, primed)]
+                if cond_pred is not None:
+                    _texts.append(cond_pred)
+                _texts += list(transitions.values()) + list(mem_transitions.values())
+                for _t in _texts:
+                    for _m, _i in _collect_mem_selects(_t, memories):
+                        _key = (_m, sexpr_render(_i))
+                        if _key not in _mempairs:
+                            _mempairs.append(_key)
+                for _m, _i in _mempairs:
+                    _aw = memories[_m][1]
+                    _tm = smt_encode._term_at_width(
+                        _i, _aw, widths, _mrg, memories=memories,
+                        functions=blackboxes)
+                    names[f"{_m}@{_i}"] = f"(select {env[_m]} {_tm})"
+            status, _vals = _session.model(
                 smt_encode._transition_query_asserts(
                     operand, cond_pred, init, widths, memories, _env, _primed,
                     primed_mem, blackboxes, blocked, base=False),
-                {**{n: n for n in _env}, **{n + "'": v for n, v in _primed.items()}})
-            s_prime = dict(s_state or {})
+                names)
+            # The session query binds both states; split them like the
+            # one-shot solver (s_state = unprimed, s_prime = primed) so the
+            # CTI cube contains only current-state names.
+            _vals = _vals or {}
+            s_state = {n: v for n, v in _vals.items() if n in widths}
+            s_prime = {n[:-1]: v for n, v in _vals.items() if n.endswith("'")}
+            for _m, _i in _mempairs:
+                if f"{_m}@{_i}" in _vals:
+                    s_mem[(_m, _i)] = _vals[f"{_m}@{_i}"]
         else:
             status, s_state, s_prime = smt_encode.solve_smt_transition_step_model(
                 operand, cond_pred, init, transitions, mem_transitions, widths,
@@ -405,12 +466,21 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
                 _session.close()
             logger.info("SMT MC: '%s' has an unresolved transition CTI; falling back.", prop_name)
             return None
-        _log_cti(prop_name, "sat", s_state, s_prime, None, None)
+        _log_cti(prop_name, "sat", s_state, s_prime, s_mem, None)
         cube = {n: v for n, v in s_state.items()}
-        from isir.verification.sat_gate.lemma_hint import _cube_to_predicate
-        pred = _cube_to_predicate(frozenset(cube.items()))
-        probe = smt_encode.solve_smt_reachability(
-            init, transitions, widths, pred, 8, functions=blackboxes, assumes=assumes)
+        _parts = [f"(eq (read {n}) {v})" for n, v in sorted(cube.items())]
+        for (_m, _i), _v in sorted(s_mem.items()):
+            _parts.append(f"(eq (mem_read {_m} {_i}) {_v})")
+        pred = _parts[0]
+        for _p in _parts[1:]:
+            pred = f"(and {pred} {_p})"
+        if memories:
+            probe = smt_encode.solve_smt_reachability_with_memory(
+                init, transitions, mem_transitions, widths, memories, pred, 8,
+                functions=blackboxes, assumes=assumes)
+        else:
+            probe = smt_encode.solve_smt_reachability(
+                init, transitions, widths, pred, 8, functions=blackboxes, assumes=assumes)
         if probe == "sat":
             if _session is not None:
                 _session.close()
@@ -424,7 +494,7 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
                 _session.close()
             logger.info("SMT MC: '%s' has an unresolved transition CTI; falling back.", prop_name)
             return None
-        blocked.append(cube)
+        blocked.append((dict(s_state), dict(s_mem)))
     if _session is not None:
         _session.close()
     logger.info("SMT MC: '%s' has an unresolved transition CTI; falling back.", prop_name)
@@ -569,6 +639,12 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
     mem_transitions = {
         k: inline_functions(v, functions) for k, v in memory_transitions_of(spec_module).items()
     }
+    # A memory with no mem_write rule keeps its contents.  Make the identity
+    # explicit: the transition path (and the memory-aware reachability solver)
+    # would otherwise leave that memory's primed array unconstrained.
+    from isir.utils.expr import parse_sexpr as _parse
+    for _m in memories:
+        mem_transitions.setdefault(_m, _parse(f"(read {_m})"))
     init = initial_values(spec_module)
 
     from isir.verification.sat_gate.isir_bridge import (
@@ -576,9 +652,22 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
     )
     trans_operand = transition_operand(spec_module, prop_name)
     if trans_operand is not None:
+        trans_cond = transition_rule_condition(spec_module, prop_name)
+        if trans_cond is not None:
+            try:
+                trans_cond = inline_functions(trans_cond, functions)
+            except Exception:
+                pass
+            _cond_str = (trans_cond if isinstance(trans_cond, str)
+                         else sexpr_to_string(trans_cond))
+            if _smt_classify(_cond_str, allowed=set(blackboxes)):
+                return None  # fail closed: the sby route handles it
+        # _rewrite_transition_operand works on list S-expressions (strings
+        # would leave `read` unprimed): parse the inlined operand back.
+        from isir.utils.expr import parse_sexpr
+        _op = parse_sexpr(operand) if isinstance(operand, str) else operand
         return _run_smt_transition_mc(
-            spec_module, prop_name, trans_operand,
-            transition_rule_condition(spec_module, prop_name),
+            spec_module, prop_name, _op, trans_cond,
             init, transitions, mem_transitions, widths, memories,
             blackboxes, assumes)
 

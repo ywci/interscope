@@ -395,6 +395,15 @@ def _always_query_asserts(inv_pred, init_values, widths, memories, env, primed,
                 continue
             w = widths[name]
             asserts.append(f"(assert (= {env[name]} (_ bv{val} {w})))")
+        # Memory arrays have no per-element init in the register init map.
+        # Keep the incremental always-query path consistent with
+        # _base_entail_memory: initial memory is the zero-filled array.
+        for name, (elem_w, addr_w) in (memories or {}).items():
+            asserts.append(
+                f"(assert (= {env[name]} ((as const "
+                f"(Array (_ BitVec {addr_w}) (_ BitVec {elem_w}))) "
+                f"(_ bv0 {elem_w}))))"
+            )
         asserts.append(f"(assert (not {_pred(inv_pred, widths, env, memories=memories, functions=functions)}))")
     else:
         asserts.append(f"(assert {_pred(inv_pred, widths, env, memories=memories, functions=functions)})")
@@ -697,14 +706,13 @@ def _transition_common(transitions, mem_transitions, widths, memories,
     asserts = []
     for n, nxt in transitions.items():
         w = widths[n]
-        asserts.append(f"(assert (= {primed[n]} {_term_at_width(nxt, w, widths, env, functions=functions)}))")
+        asserts.append(f"(assert (= {primed[n]} {_term_at_width(nxt, w, widths, env, memories=memories, functions=functions)}))")
     for mem, expr in (mem_transitions or {}).items():
-        elem_w, addr_w = memories[mem]
-        idx = _term(expr[1], widths, env, memories=memories, functions=functions)
-        idx = _coerce(idx, _term_width(expr[1], widths, memories, functions=functions), addr_w)
-        val = _term(expr[2], widths, env, memories=memories, functions=functions)
-        val = _coerce(val, _term_width(expr[2], widths, memories, functions=functions), elem_w)
-        asserts.append(f"(assert (= {primed_mem[mem]} (store {env[mem]} {idx} {val})))")
+        # `expr` is the whole next-state array term (an ite chain of stores,
+        # or the identity read): render it like the always path does.
+        asserts.append(
+            f"(assert (= {primed_mem[mem]} "
+            f"{_term(expr, widths, env, memories=memories, functions=functions)}))")
     asserts += _render_assumes(assumes, widths, env, memories, functions)
     asserts += _render_assumes(assumes, widths, primed, memories, functions)
     return decls, asserts, env, primed, primed_mem
@@ -719,6 +727,15 @@ def _transition_query_asserts(operand, cond_pred, init_values, widths,
     for m in (memories or {}):
         merged_env[f"__primed_{m}"] = primed_mem[m]
     asserts = []
+    if base:
+        # Initial memories are the zero-filled arrays (matching the reference
+        # interpreter and _base_entail_memory).
+        for name, (elem_w, addr_w) in (memories or {}).items():
+            asserts.append(
+                f"(assert (= {env[name]} ((as const "
+                f"(Array (_ BitVec {addr_w}) (_ BitVec {elem_w}))) "
+                f"(_ bv0 {elem_w}))))"
+            )
     if base and init_values:
         for n, v in init_values.items():
             w = widths[n]
@@ -728,13 +745,24 @@ def _transition_query_asserts(operand, cond_pred, init_values, widths,
                 asserts.append(f"(assert (= {env[n]} {'#b1' if v else '#b0'}))")
             else:
                 asserts.append(f"(assert (= {env[n]} (_ bv{v} {w})))")
-    if not base and cond_pred is not None:
+    if cond_pred is not None:
         asserts.append(f"(assert {_pred(cond_pred, widths, env, memories=memories, functions=functions)})")
     rewritten = _rewrite_transition_operand(operand, primed)
     asserts.append(f"(assert (not {_pred(rewritten, widths, merged_env, memories=memories, functions=functions)}))")
     for cube in (blocked_cubes or []):
-        parts = [_pred(["eq", ["read", n], v], widths, env, functions=functions)
-                 for n, v in sorted(cube.items())]
+        if isinstance(cube, tuple) and len(cube) == 2:
+            _regs, _memobs = cube
+        else:
+            _regs, _memobs = cube, None
+        parts = [_pred(["eq", ["read", n], v], widths, merged_env,
+                       functions=functions)
+                 for n, v in sorted((_regs or {}).items())]
+        for (m, idx), v in sorted((_memobs or {}).items()):
+            parts.append(_pred(f"(eq (mem_read {m} {idx}) {v})", widths,
+                               merged_env, memories=memories,
+                               functions=functions))
+        if not parts:
+            continue
         conj = parts[0]
         for p2 in parts[1:]:
             conj = f"(and {conj} {p2})"
@@ -747,8 +775,8 @@ def _transition_asserts(operand, cond_pred, init_values, transitions,
                         blocked_cubes, base: bool):
     """Declarations + asserts for the transition-kind queries.
 
-    BASE asserts init(s); STEP asserts cond(s).  Both assert T(s, s') and
-    ``not operand[read->s', prev->s]``.
+    BASE and STEP both assert cond(s), T(s, s') and
+    ``not operand[read->s', prev->s]``; BASE also asserts init(s).
     """
     decls, asserts, env, primed, primed_mem = _transition_common(
         transitions, mem_transitions, widths, memories, functions, assumes)

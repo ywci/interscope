@@ -145,3 +145,21 @@ class TestLLMClientBaseResolution:
         client = LLMClient(provider="anthropic", model="claude-3")
         assert client.api_base == "http://anthropic-proxy:8080"
         assert llm_client.anthropic.Anthropic.call_args.kwargs["base_url"] == "http://anthropic-proxy:8080"
+
+
+def test_llm_client_httpx2_shim_falls_back_to_httpx(monkeypatch):
+    """When httpx2 is unavailable (openai<3 installs), the client still
+    imports and uses httpx; when httpx2 exists, it is preferred."""
+    import importlib
+    import sys
+    import isir.backends.llm_client as mod
+
+    assert hasattr(mod.httpx, "Timeout")
+    monkeypatch.setitem(sys.modules, "httpx2", None)
+    try:
+        importlib.reload(mod)
+        assert mod.httpx.__name__ == "httpx"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(mod)
+    assert mod.httpx.__name__ in ("httpx2", "httpx")
