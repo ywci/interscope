@@ -706,7 +706,23 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
         else:
             init_vals.append(str(init))
     if has_mem:
-        mem_inits = " ".join("nil" for _ in memory_names)
+        # Initial memory is a zero-filled dense list of the declared depth
+        # (matching the reference interpreter's 0-default reads): ACL2 `nth`
+        # on nil returns NIL, and (= NIL 0) is NIL, so a nil initial memory
+        # would make `(eq (mem_read mem 0) 0)` false at the initial state.
+        def _mem_init_for(_s):
+            _d = getattr(_s, "depth", None)
+            if _d is None:
+                _dt = _s.data_type
+                if isinstance(_dt, dict):
+                    _d = _dt.get("depth")
+                else:
+                    _mm = re.match(r"memory\(.*,\s*(\d+)\)", str(_dt))
+                    _d = int(_mm.group(1)) if _mm else None
+            return (f"(make-list {int(_d)} :initial-element 0)" if _d else "nil")
+
+        _mem_states = [s for s in spec_module.state_ops if s.kind == "memory"]
+        mem_inits = " ".join(_mem_init_for(s) for s in _mem_states)
         init_list = f"(cons (list {' '.join(init_vals)}) (list {mem_inits}))"
     else:
         init_list = f"(list {' '.join(init_vals)})"

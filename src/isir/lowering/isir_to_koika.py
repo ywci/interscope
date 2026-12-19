@@ -962,15 +962,10 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
                 f"  - inversion Hstep; subst; simpl; auto.\n"
                 f"Qed."
 )
-    for mem in memories:
-        trivial_invariants.append(
-            f"Lemma {mem.state_name}_nil : forall s, reachable s -> {mem.state_name} s = nil.\n"
-            f"Proof.\n"
-            f"  induction 1 as [| s' s'' inputs' Hreach IH Hstep].\n"
-            f"  - reflexivity.\n"
-            f"  - inversion Hstep; subst; simpl; rewrite IH; reflexivity.\n"
-            f"Qed."
-)
+    # Do not emit "<mem>_nil" lemmas: the theorem-semantics memory state starts
+    # as a zero-filled list of the declared depth now, not nil.  A nil invariant
+    # would be false (and was previously vacuously true because list_update nil
+    # was a no-op).
 
     schedule = spec_module.schedule_op
     # "parallel" schedules compose every rule into one atomic step (capturing
@@ -1132,7 +1127,17 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
             init_val = str(init_val)
         init_vals.append(init_val)
     for mem in memories:
-        init_vals.append("nil")
+        # Memory state is a dense list in the theorem semantics.  A nil
+        # initial value made list_update nil a no-op (every memory read then
+        # stayed at 0), so use a zero-filled list of the declared depth.
+        mem_depth = getattr(mem, "depth", None)
+        if mem_depth is None:
+            if isinstance(mem.data_type, dict):
+                mem_depth = mem.data_type.get("depth")
+            else:
+                m = re.match(r"memory\(.*,\s*(\d+)\)", str(mem.data_type))
+                mem_depth = int(m.group(1)) if m else 0
+        init_vals.append(f"(repeat 0 {int(mem_depth)})" if mem_depth else "nil")
     init_expr = "(mkState " + " ".join(init_vals) + ")"
     state_defs.append("(* Initial state *)")
     state_defs.append(f"Definition initial_state : state := {init_expr}.")

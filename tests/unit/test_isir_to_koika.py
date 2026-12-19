@@ -197,7 +197,10 @@ def test_state_initialization():
     koika_mod = isir_to_koika.convert(spec_mod)
 
     state_text = "\n".join(koika_mod.state_definitions)
-    assert "Definition initial_state : state := (mkState 0 nil)" in state_text
+    assert "Definition initial_state : state := (mkState 0 (repeat 0 16))" in state_text
+    # The dense zero-filled list replaced nil, so the old mem_nil invariant
+    # (false now, and vacuous when list_update nil was a no-op) is gone.
+    assert "mem_nil" not in state_text
 
 
 def test_boolean_false_converts_to_coq_false():
@@ -1036,3 +1039,14 @@ def test_split_parent_scoping_survives_act_naming():
     code = km.to_coq_code() if hasattr(km, "to_coq_code") else str(km)
     assert "Theorem p_step_proved" in code, code[-800:]
     assert "/\\" in code.split("Theorem p_step_proved", 1)[1].split("Admitted", 1)[0]
+
+
+def test_memory_initial_state_zero_filled_for_string_data_type():
+    spec_mod = create_basic_spec_module()
+    for st in spec_mod.state_ops:
+        if st.kind == "memory":
+            st.data_type = "memory(bits<8>, 16)"
+    koika_mod = isir_to_koika.convert(spec_mod)
+    state_text = "\n".join(koika_mod.state_definitions)
+    assert "(mkState 0 (repeat 0 16))" in state_text
+    assert "mem_nil" not in state_text

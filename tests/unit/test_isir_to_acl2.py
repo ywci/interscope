@@ -118,6 +118,14 @@ class TestSpecToAcl2Basic:
         assert "0" in init_def.body
         assert "nil" in init_def.body
 
+    def test_initial_memory_is_zero_filled_dense_list(self):
+        from isir.dialects import isir as _isir
+        from isir.lowering import isir_to_acl2 as _l
+        spec = create_basic_spec_module()
+        acl2_mod = _l.convert(spec)
+        init_def = next(d for d in acl2_mod.defuns if d.func_name.endswith("_init"))
+        assert "(make-list 8 :initial-element 0)" in init_def.body
+
     def test_transition_function_exists(self):
         acl2_mod = isir_to_acl2.convert(create_basic_spec_module())
         step_def = next(d for d in acl2_mod.defuns if d.func_name.endswith("_step"))
