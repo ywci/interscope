@@ -119,21 +119,26 @@ run_sat_gate_tests() {
 run_clean() {
     log_info "Cleaning generated files..."
 
-    find . -type f -name '*.pyc' -delete || true
-    find . -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-    find . -type d -name '.pytest_cache' -exec rm -rf {} + 2>/dev/null || true
+    # Never touch third_party (built toolchains: Kōika, Kalyx, ACL2 carry
+    # .vo/.pyc/etc. that must survive a clean), the venv, or build/.
+    # NOTE: `-delete` implies `-depth`, which disables `-prune`; exclude by
+    # path predicate instead.
+    local keep=(-not -path './third_party/*' -not -path './.venv/*' -not -path './build/*')
+    find . "${keep[@]}" -type f -name '*.pyc' -delete || true
+    find . "${keep[@]}" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    find . "${keep[@]}" -type d -name '.pytest_cache' -exec rm -rf {} + 2>/dev/null || true
 
-    find . -type f -name '_CoqProject' -delete || true
-    find . -type f -name '*.vo' -delete || true
-    find . -type f -name '*.vos' -delete || true
-    find . -type f -name '*.vok' -delete || true
-    find . -type f -name '*.glob' -delete || true
-    find . -type f -name '*.aux' -delete || true
-    find . -type f -name '.lia.cache' -delete || true
-    find . -type f -name '.nia.cache' -delete || true
-    find . -type f -name 'test.v' -delete || true
-    find . -type f -name 'test.ml' -delete || true
-    find . -type f -name 'test.mli' -delete || true
+    find . "${keep[@]}" -type f -name '_CoqProject' -delete || true
+    find . "${keep[@]}" -type f -name '*.vo' -delete || true
+    find . "${keep[@]}" -type f -name '*.vos' -delete || true
+    find . "${keep[@]}" -type f -name '*.vok' -delete || true
+    find . "${keep[@]}" -type f -name '*.glob' -delete || true
+    find . "${keep[@]}" -type f -name '*.aux' -delete || true
+    find . "${keep[@]}" -type f -name '.lia.cache' -delete || true
+    find . "${keep[@]}" -type f -name '.nia.cache' -delete || true
+    find . "${keep[@]}" -type f -name 'test.v' -delete || true
+    find . "${keep[@]}" -type f -name 'test.ml' -delete || true
+    find . "${keep[@]}" -type f -name 'test.mli' -delete || true
 
     rm -rf build/ || true
     rm -rf .uv-cache/ || true
@@ -154,10 +159,16 @@ run_clean_all() {
 
     local targets=(".venv" ".uv-cache" "build")
     if [[ $include_tools -eq 1 ]]; then
+        # Every installed toolchain under third_party (deep clean only — the
+        # routine `--clean` never touches third_party).
         targets+=(
             "third_party/rocq-mcp"
             "third_party/acl2-mcp"
             "third_party/koika"
+            "third_party/kalyx"
+            "third_party/acl2"
+            "third_party/acl2-books"
+            "third_party/bin"
         )
     fi
 
@@ -177,8 +188,9 @@ run_clean_all() {
         done
     fi
     log_warning "System-installed tools are NOT removed:"
-    echo "    opam switches (e.g. coq-8.18-ocaml-4.14, default),"
-    echo "    ACL2, SymbiYosys, Coq, uv, and any globally installed Python packages."
+    echo "    opam switches (e.g. coq-8.18-ocaml-4.14, default), SymbiYosys,"
+    echo "    Coq, uv, and any globally installed Python packages (ACL2 built into"
+    echo "    third_party/acl2 IS removed by this deep clean)."
     echo "    The global uv cache (\$XDG_CACHE_HOME/uv or ~/.cache/uv) is also left"
     echo "    untouched — run 'uv cache clean' if you want to reclaim that space."
     echo ""

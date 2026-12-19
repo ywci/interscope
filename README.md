@@ -1,5 +1,7 @@
 # InterScope: Leveraging ISIR for Multi‑Engine Hardware Verification
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 InterScope is the reference implementation of **ISIR** (InterScope IR), a semi‑formal specification intermediate representation for multi‑engine hardware verification. It bridges natural‑language design specifications with simulation, model checking, and theorem proving (Kōika/Coq and ACL2).
 
 The project provides:
@@ -44,7 +46,7 @@ cd interscope
 
 | Flag | Effect |
 |------|--------|
-| `--no-external` | Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys, iverilog). Only the Python venv and core Python dependencies are set up. |
+| `--no-external` | Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, Kalyx, iverilog, SymbiYosys). Only the Python venv and core Python dependencies are set up. |
 | `--install-koika-switch` | Automatically create the dedicated Kōika opam switch (OCaml 4.14.2 + Coq 8.18.0). Without this flag, the installer exits with the exact `opam switch create` command to run manually. |
 | `-h`, `--help` | Show the installer's own help text. |
 
@@ -145,7 +147,7 @@ These global options apply to all commands (`compile`, `verify`, `sim`, etc.).
 
 | Command | Description |
 |---------|-------------|
-| `./run.sh --compile <file.isir>` | Compile an ISIR design to a backend. Defaults to `direct` (short-path RTL). Backends: `direct` (short-path RTL), `koika` (long-path RTL), `acl2`, `assert`, `diff` (short-vs-long differential). |
+| `./run.sh --compile <file.isir>` | Compile an ISIR design to a backend. Defaults to `direct` (short-path RTL). Backends: `direct` (short-path RTL), `koika` (long-path RTL), `kalyx` (third Kōika→Calyx path via the verified Kalyx compiler; register-only subset, fail-closed), `acl2`, `assert`, `diff` (short-vs-long differential), `diff3` (direct vs koika vs kalyx three-path lockstep differential). |
 | `./run.sh --verify <file.isir>` | Run proof obligations (theorem proving **or** model checking) on the design. |
 | `./run.sh --sim <file.isir>` | Compile to RTL and run Verilator simulation (produces a VCD trace). |
 | `./run.sh --lift <vcd_file>` | Lift a VCD trace to an abstract ISIR trace (YAML). |

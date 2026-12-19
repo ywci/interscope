@@ -126,8 +126,9 @@ def _generate_testbench(spec: SpecModule, short_module: str, long_module: str,
     states = _compare_states(spec)
     state_widths = {s.state_name: _width_of(s.data_type) for s in spec.state_ops if s.kind != "memory"}
 
-    short_ports = ", ".join(f".{_esc(i.name)}({_drv(i.name)})" for i in inputs)
-    long_ports = ", ".join(f".Inp_{i.name}({_drv(i.name)})" for i in inputs)
+    # Port connections without a trailing comma so input-less designs work.
+    short_ports = "".join(f", .{_esc(i.name)}({_drv(i.name)})" for i in inputs)
+    long_ports = "".join(f", .Inp_{i.name}({_drv(i.name)})" for i in inputs)
 
     lines = []
     lines.append("module tb;")
@@ -143,8 +144,8 @@ def _generate_testbench(spec: SpecModule, short_module: str, long_module: str,
         w = state_widths.get(short, 1)
         lines.append(f"  reg [{w - 1}:0] prev_{short} = 0;" if w > 1 else f"  reg prev_{short} = 0;")
 
-    lines.append(f"  {short_module} short_path(.{clk}({clk}), .{short_rst}(short_rst), {short_ports});")
-    lines.append(f"  {long_module} long_path(.{clk}({clk}), .{long_rst}(long_rst), {long_ports});")
+    lines.append(f"  {short_module} short_path(.{clk}({clk}), .{short_rst}(short_rst){short_ports});")
+    lines.append(f"  {long_module} long_path(.{clk}({clk}), .{long_rst}(long_rst){long_ports});")
     lines.append(f"  always #5 {clk} = ~{clk};")
 
     lines.append("  integer cyc;")
@@ -246,3 +247,100 @@ def diff_design(spec: SpecModule, short_dir: Path, long_dir: Path,
                               first_divergent_cycle=int(parts[1]), divergence_kind="state_mismatch",
                               observable=parts[2], short_value=parts[3], long_value=parts[4])
     return DiffResult(design=design, status="error", message=stderr[:400] or "no result")
+
+
+def _generate_kalyx_testbench(spec: SpecModule, short_module: str,
+                              kalyx_module: str, cycles: int, seed: int) -> str:
+    """Short path (direct RTL) vs the Calyx-compiled kalyx path, lockstep.
+
+    Only valid for kalyx's subset (no inputs).  The Calyx component runs with
+    ``go`` tied high; both sides update on the same clock edge, so the states
+    compare in the same cycle.  Reset is deasserted at a negedge to avoid the
+    posedge sampling race between the two RTL styles.
+    """
+    clk = spec.clocks[0]["name"] if spec.clocks else "clk"
+    rst = spec.resets[0] if spec.resets else None
+    short_rst = rst["name"] if rst else "rst"
+    short_active_high = (rst or {}).get("polarity", "active_high") == "active_high"
+    states = [s.state_name for s in spec.state_ops if s.kind != "memory"]
+
+    lines = ["module tb;"]
+    lines.append(f"  reg {clk} = 0;")
+    lines.append("  reg reset_active = 1;")
+    lines.append(f"  wire short_rst = {'reset_active' if short_active_high else '~reset_active'};")
+    lines.append("  wire kalyx_done;")
+    lines.append("  always #5 clk = ~clk;")
+    lines.append(f"  {short_module} short_path(.{clk}({clk}), .{short_rst}(short_rst));")
+    lines.append(f"  {kalyx_module} kalyx_path(.go(1'b1), .clk(clk), .reset(reset_active), .done(kalyx_done));")
+    lines.append("  integer cyc;")
+    lines.append("  initial begin")
+    lines.append("    reset_active = 1;")
+    lines.append("    repeat (2) @(posedge clk);")
+    lines.append("    @(negedge clk);")
+    lines.append("    reset_active = 0;")
+    lines.append("    for (cyc = 0; cyc < CYCLES; cyc = cyc + 1) begin")
+    lines.append("      @(posedge clk);")
+    lines.append("      @(negedge clk);")
+    for st in states:
+        lines.append(f"      if (short_path.{st} !== kalyx_path.{st}_out) begin")
+        lines.append(f"        $display(\"DIVERGE3|%0d|{st}|%0d|%0d\", cyc, short_path.{st}, kalyx_path.{st}_out);")
+        lines.append("        $fatal(1, \"DIVERGENCE\");")
+        lines.append("      end")
+    lines.append("    end")
+    lines.append('    $display("AGREED");')
+    lines.append("    $finish;")
+    lines.append("  end")
+    lines.append("endmodule")
+    return "\n".join(lines)
+
+
+def diff_design_three(spec: SpecModule, short_dir: Path, long_dir: Path,
+                      kalyx_dir: Path, cycles: int = 20, seed: int = 0) -> DiffResult:
+    """Three-path differential: short==long (existing) AND short==kalyx."""
+    from isir.lowering.isir_to_kalyx import kalyx_supported
+
+    res = diff_design(spec, short_dir, long_dir, cycles=cycles, seed=seed)
+    if res.status != "agreed_long_short":
+        return res
+    reason = kalyx_supported(spec)
+    if reason is not None:
+        return DiffResult(design=spec.name, status="kalyx_unsupported", message=reason)
+
+    from isir.cli.compile import _compile_kalyx
+    out = _compile_kalyx(spec, Path(kalyx_dir), None)[0]
+    if not out.success:
+        return DiffResult(design=spec.name, status="error",
+                          message=f"kalyx emit failed: {out.error_message}")
+    kalyx_v = Path(kalyx_dir) / f"{spec.name}_kalyx.v"
+    if not kalyx_v.exists():
+        return DiffResult(design=spec.name, status="kalyx_no_verilog",
+                          message="calyx compiler not available")
+
+    # Rename the calyx module (and its main wrapper's instantiation) so it
+    # does not clash with the short module of the same design name.
+    workdir = Path(tempfile.mkdtemp(prefix="diff3_", dir=Path(kalyx_dir)))
+    import re as _re
+    text = kalyx_v.read_text()
+    text = _re.sub(rf"\b{_re.escape(spec.name)}\b", f"{spec.name}_kalyx", text)
+    kalyx_renamed = workdir / f"{spec.name}_kalyx.v"
+    kalyx_renamed.write_text(text)
+
+    short_rtl = Path(short_dir) / f"{spec.name}_direct.v"
+    tb = _generate_kalyx_testbench(spec, spec.name, f"{spec.name}_kalyx", cycles, seed)
+    tb_path = workdir / "tb.v"
+    tb_path.write_text(tb.replace("CYCLES", str(cycles)))
+
+    # The calyx-emitted Verilog already carries the std_* primitive modules.
+    stdout, stderr = _run_sim(workdir, tb_path, [short_rtl, kalyx_renamed])
+    if "AGREED" in stdout:
+        return DiffResult(design=spec.name, status="agreed_three_paths")
+    for line in stdout.splitlines():
+        if line.startswith("DIVERGE3|"):
+            parts = line.split("|")
+            return DiffResult(design=spec.name, status="divergent_kalyx_short",
+                              first_divergent_cycle=int(parts[1]),
+                              divergence_kind="state_mismatch",
+                              observable=parts[2], short_value=parts[3],
+                              long_value=parts[4])
+    return DiffResult(design=spec.name, status="error",
+                      message=stderr[-400:] or "no result")

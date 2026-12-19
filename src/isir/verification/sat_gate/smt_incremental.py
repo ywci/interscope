@@ -11,6 +11,7 @@ import queue
 import re
 import subprocess
 import threading
+import time
 import weakref
 from typing import Dict, List, Optional, Tuple
 
@@ -45,26 +46,32 @@ class SmtSession:
         weakref.finalize(self, _kill_proc, self._proc)
 
     def _write(self, text: str) -> None:
-        assert self._proc.stdin is not None
-        self._proc.stdin.write(text)
-        self._proc.stdin.flush()
+        try:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(text)
+            self._proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            self._queue.put(None)  # mark the session dead
 
     def _read_loop(self) -> None:
         assert self._proc.stdout is not None
         for line in self._proc.stdout:
             self._queue.put(line)
+        self._queue.put(None)  # EOF sentinel: the session is dead
 
     def _collect(self, want_ready: bool) -> str:
         out: List[str] = []
-        end = self.timeout + 5.0
-        try:
-            while True:
-                line = self._queue.get(timeout=end)
-                out.append(line)
-                if want_ready and _READY in line:
-                    break
-        except queue.Empty:
-            pass
+        deadline = time.monotonic() + self.timeout + 5.0
+        while time.monotonic() < deadline:
+            try:
+                line = self._queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            if line is None:
+                break  # EOF: the solver process died; return what we have
+            out.append(line)
+            if want_ready and _READY in line:
+                break
         return "".join(out)
 
     def _roundtrip(self, body: str) -> str:

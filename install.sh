@@ -955,12 +955,21 @@ install_kalyx() {
         fi
     fi
 
-    log_info "Building Kalyx (Coq theory + extraction + OCaml)..."
-    if (cd "$KALYX_DIR" && ./run.sh build); then
-        log_success "Kalyx built at third_party/kalyx."
+    log_info "Installing Kalyx (its own installer vendors the pinned Kōika clone and dune environment)..."
+    if (cd "$KALYX_DIR" && ./install.sh); then
+        log_success "Kalyx installed at third_party/kalyx."
+    elif (cd "$KALYX_DIR" && eval "$(opam env)" && ./run.sh build); then
+        log_success "Kalyx built (bare dune build) at third_party/kalyx."
     else
         log_warning "Kalyx build failed; the kalyx RTL backend will be unavailable."
         return 0
+    fi
+    local KALYX_BIN="$KALYX_DIR/_build/default/src/ocaml/bin/kalyx_main.exe"
+    if [[ -x "$KALYX_BIN" ]]; then
+        safe_smoke_test "Kalyx emitter" "$KALYX_BIN" --list
+        mkdir -p "$SCRIPT_DIR/third_party/bin"
+        ln -sf "$KALYX_BIN" "$SCRIPT_DIR/third_party/bin/kalyx"
+        log_success "Kalyx emitter linked at third_party/bin/kalyx."
     fi
 
     # Calyx (Rust) turns the emitted .futil into synthesizable Verilog.
@@ -1077,7 +1086,7 @@ ${BOLD}Usage:${RESET}
 
 ${BOLD}Options:${RESET}
   -h, --help            Show this help message and exit.
-  --no-external         Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys).
+  --no-external         Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, Kalyx, iverilog, SymbiYosys).
   --install-koika-switch  Automatically create the correct opam switch for Kōika (OCaml 4.14.2 + Coq 8.18).
 
 ${BOLD}Description:${RESET}

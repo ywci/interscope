@@ -1,0 +1,213 @@
+from isir.dialects import isir
+from isir.lowering.isir_to_kalyx import generate, kalyx_supported
+
+
+def _counter():
+    mod = isir.SpecModule(name="kcount")
+    mod.state_ops.append(isir.SpecStateOp(state_name="count", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="inc", condition="true",
+        actions=["(write count (add (read count) 1))"]))
+    return mod
+
+
+def test_generate_matches_kalyx_design_shape():
+    code = generate(_counter())
+    assert 'From Kalyx Require Import KalyxCore KalyxSource KalyxDesugar.' in code
+    assert "{{ write0(Kcount, (read0(Kcount) + |8`d1|)) }}" in code
+    assert 'k_name := "kcount"' in code
+    assert "desugar_action" in code and "k_regs" in code
+
+
+def test_kalyx_supported_rejects_unknown_ops():
+    mod = _counter()
+    mod.rule_ops[0].actions = ["(write count (div (read count) 2))"]
+    assert kalyx_supported(mod) is not None
+    assert kalyx_supported(_counter()) is None
+
+
+def test_new_kalyx_ops_render():
+    from isir.lowering.isir_to_kalyx import _dsl
+    regs, widths = {"a", "b"}, {"a": 32, "b": 32}
+    cases = {
+        "shl": "(read0(Ka) << read0(Kb))",
+        "shr": "(read0(Ka) >> read0(Kb))",
+        "ashr": "(read0(Ka) >>> read0(Kb))",
+        "mul": "(read0(Ka) * read0(Kb))",
+        "neq": "(read0(Ka) != read0(Kb))",
+    }
+    for op, expected in cases.items():
+        assert _dsl([op, ["read", "a"], ["read", "b"]], regs, widths) == expected, op
+
+def test_gate_covers_rule_conditions():
+    from isir.lowering.isir_to_kalyx import kalyx_supported
+    mod = _counter()
+    mod.rule_ops[0].condition = "(div (read count) 2)"
+    assert kalyx_supported(mod) is not None
+    mod.rule_ops[0].condition = "(eq (read count) 3)"
+    assert kalyx_supported(mod) is None
+
+
+def test_literal_width_follows_sibling():
+    from isir.lowering.isir_to_kalyx import _dsl
+    regs, widths = {"a"}, {"a": 8}
+    assert _dsl(["add", ["read", "a"], 1], regs, widths) == "(read0(Ka) + |8`d1|)"
+    widths = {"a": 32}
+    assert _dsl(["add", ["read", "a"], 1], regs, widths) == "(read0(Ka) + |32`d1|)"
+
+
+def test_multi_register_rule_and_sequence_shape():
+    from isir.dialects import isir
+    from isir.lowering.isir_to_kalyx import generate, kalyx_supported
+    mod = isir.SpecModule(name="seq2")
+    mod.state_ops.append(isir.SpecStateOp(state_name="p", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.state_ops.append(isir.SpecStateOp(state_name="q", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="(eq (read p) 0)",
+        actions=["(write p (add (read p) 1))", "(write q (read p))"]))
+    assert kalyx_supported(mod) is None
+    code = generate(mod)
+    assert "WKstep => {{ if (read0(Kp) == |8`d0|) then " in code
+    assert "write0(Kp, (read0(Kp) + |8`d1|)) ; write0(Kq, read0(Kp))" in code
+    assert "seq2_reg_t := Kp | Kq" in code
+
+
+def test_kalyx_supported_rejects_input_bearing_designs():
+    from isir.dialects import isir
+    from isir.lowering.isir_to_kalyx import kalyx_supported
+    mod = _counter()
+    mod.inputs.append(isir.Interface(name="inc", direction="input", data_type="bool"))
+    assert kalyx_supported(mod) is not None
+
+
+def test_bitwise_ops_render_with_koika_dsl_tokens():
+    from isir.lowering.isir_to_kalyx import _dsl
+    regs, widths = {"a", "b"}, {"a": 8, "b": 8}
+    assert _dsl(["and", ["read", "a"], ["read", "b"]], regs, widths) == "(read0(Ka) && read0(Kb))"
+    assert _dsl(["or", ["read", "a"], ["read", "b"]], regs, widths) == "(read0(Ka) || read0(Kb))"
+    assert _dsl(["xor", ["read", "a"], ["read", "b"]], regs, widths) == "(read0(Ka) ^ read0(Kb))"
+
+
+def test_comparison_ops_render():
+    from isir.lowering.isir_to_kalyx import _dsl
+    regs, widths = {"a", "b"}, {"a": 8, "b": 8}
+    for op, tok in [("lt", "<"), ("le", "<="), ("lte", "<="), ("gt", ">"),
+                    ("ge", ">="), ("gte", ">=")]:
+        out = _dsl([op, ["read", "a"], ["read", "b"]], regs, widths)
+        assert out == f"(read0(Ka) {tok} read0(Kb))", (op, out)
+
+
+def test_multi_rule_designs_are_rejected():
+    from isir.dialects import isir
+    import pytest
+    mod = isir.SpecModule(name="two")
+    mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="r1", condition="true",
+                                        actions=["(write x (add (read x) 1))"]))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="r2", condition="(eq (read x) 5)",
+                                        actions=["(write x 0)"]))
+    assert kalyx_supported(mod) is not None
+    with pytest.raises(ValueError):
+        generate(mod)
+
+
+def test_design_width_is_max_register_width():
+    from isir.dialects import isir
+    mod = isir.SpecModule(name="wide")
+    mod.state_ops.append(isir.SpecStateOp(state_name="a", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.state_ops.append(isir.SpecStateOp(state_name="b", kind="register",
+                                          data_type="bits<16>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="r", condition="true",
+                                        actions=["(write a (read b))"]))
+    assert 'k_width := 16' in generate(mod)
+
+
+def _kalyx_binary():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    for cand in (root / "third_party" / "bin" / "kalyx",
+                 root / "third_party" / "kalyx" / "_build" / "default"
+                 / "src" / "ocaml" / "bin" / "kalyx_main.exe"):
+        if cand.exists():
+            return cand
+    return None
+
+
+def test_compile_kalyx_skips_unsupported_designs(tmp_path):
+    from isir.cli.compile import _compile_kalyx
+    mod = _counter()
+    mod.rule_ops[0].actions = ["(write count (div (read count) 2))"]
+    res = _compile_kalyx(mod, tmp_path, None)
+    assert len(res) == 1 and res[0].success is False
+    assert "unsupported" in (res[0].error_message or "")
+
+
+def test_compile_kalyx_end_to_end(tmp_path):
+    import pytest
+    if _kalyx_binary() is None:
+        pytest.skip("kalyx binary not built")
+    from isir.cli.compile import _compile_kalyx
+    res = _compile_kalyx(_counter(), tmp_path, None)
+    assert res[0].success, res[0].error_message
+    futil = tmp_path / "kcount.futil"
+    assert futil.exists()
+    text = futil.read_text()
+    assert "component kcount" in text and "std_reg" in text
+    assert (tmp_path / "kcount_kalyx.v").exists()
+
+
+def test_compile_kalyx_skips_when_binary_missing(tmp_path, monkeypatch):
+    import isir.cli.compile as _cc
+    monkeypatch.setattr(_cc, "_kalyx_binary", lambda root: None)
+    res = _cc._compile_kalyx(_counter(), tmp_path, None)
+    assert res[0].success is False
+    assert "not installed" in (res[0].error_message or "")
+    assert res[0].metadata.get("skipped")
+
+
+def test_kalyx_output_matches_the_kalyx_dsladd_golden(tmp_path):
+    import pytest
+    if _kalyx_binary() is None:
+        pytest.skip("kalyx binary not built")
+    from pathlib import Path as _P
+    golden = (_P(__file__).resolve().parents[2] / "third_party" / "kalyx"
+              / "tests" / "golden" / "calyx" / "dsladd.futil")
+    if not golden.exists():
+        pytest.skip("kalyx golden files not present")
+    from isir.cli.compile import _compile_kalyx
+    mod = isir.SpecModule(name="dsladd")
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<32>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="add7", condition="true",
+        actions=["(write r (add (read r) 7))"]))
+    res = _compile_kalyx(mod, tmp_path, None)
+    assert res[0].success, res[0].error_message
+    text = (tmp_path / "dsladd.futil").read_text()
+    assert text == golden.read_text()
+
+
+def test_three_way_differential_agrees(tmp_path):
+    import pytest
+    if _kalyx_binary() is None:
+        pytest.skip("kalyx binary not built")
+    from isir.cli.compile import _calyx_binary
+    if _calyx_binary() is None:
+        pytest.skip("calyx compiler not available")
+    from isir.lowering.rtl_differential import diff_design_three
+    mod = isir.SpecModule(name="kx3")
+    mod.clocks = [{"name": "clk", "edge": "posedge", "period": None}]
+    mod.resets = [{"name": "rst", "polarity": "active_high", "async": False,
+                   "affects": "all"}]
+    mod.state_ops.append(isir.SpecStateOp(state_name="count", kind="register",
+                                          data_type="bits<4>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="tick", condition="true",
+                                        actions=["(write count (add (read count) 1))"]))
+    res = diff_design_three(mod, tmp_path / "rtl_direct", tmp_path / "rtl",
+                            tmp_path / "rtl_kalyx", cycles=8, seed=0)
+    assert res.status == "agreed_three_paths", (res.status, res.message)

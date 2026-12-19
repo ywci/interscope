@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 import time
+import shutil
 from pathlib import Path
 from typing import Optional, Dict, List
 from isir.parser.parser import parse_isir
@@ -33,8 +34,8 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("input", type=str, help="Path to the .isir file")
     parser.add_argument("--out-dir", "-o", type=str, default=None,
                         help="Output directory (default: build/<design_name>/ under project root)")
-    parser.add_argument("--backend", "-b", choices=["direct", "koika", "acl2", "assert", "diff"], default="direct",
-                        help="Target backend: direct (short-path RTL, default), koika (long-path RTL), "
+    parser.add_argument("--backend", "-b", choices=["direct", "koika", "kalyx", "acl2", "assert", "diff", "diff3"], default="direct",
+                        help="Target backend: direct (short-path RTL, default), koika (long-path RTL), kalyx (Kōika→Calyx→Verilog via the verified Kalyx compiler), "
                              "acl2, assert, diff (short-vs-long differential)")
     parser.add_argument("--assert-lang", choices=["sva", "vhdl", "verilog_ovl"], default="sva",
                         help="When backend=assert, choose assertion language (default: sva)")
@@ -158,12 +159,16 @@ def compile_spec(args: argparse.Namespace) -> int:
             results = _compile_direct(spec_module, out_dir, args)
         elif args.backend == "koika":
             results = _compile_koika(spec_module, out_dir, args, config)
+        elif args.backend == "kalyx":
+            results = _compile_kalyx(spec_module, out_dir, args)
         elif args.backend == "acl2":
             results = _compile_acl2(spec_module, out_dir, args)
         elif args.backend == "assert":
             results = _compile_assert(spec_module, out_dir, args)
         elif args.backend == "diff":
             return _run_differential(spec_module, out_dir, args)
+        elif args.backend == "diff3":
+            return _run_differential3(spec_module, out_dir, args)
         else:
             logger.error(f"Unsupported backend: {args.backend}")
             return 1
@@ -307,6 +312,84 @@ def _compile_koika(spec_module, out_dir, args, config) -> List[BackendResult]:
     return results
 
 
+def _calyx_binary():
+    """Locate the Calyx compiler: PATH, cargo's bin dir, or third_party/bin."""
+    cand = shutil.which("calyx")
+    if cand:
+        return cand
+    for p in (Path.home() / ".cargo" / "bin" / "calyx",
+              Path(__file__).resolve().parents[3] / "third_party" / "bin" / "calyx"):
+        if p.exists():
+            return str(p)
+    return None
+
+
+def _kalyx_binary(root: Path):
+    """Locate the kalyx emitter: the installer's link, else the build tree."""
+    for cand in (root / "third_party" / "bin" / "kalyx",
+                 root / "third_party" / "kalyx" / "_build" / "default"
+                 / "src" / "ocaml" / "bin" / "kalyx_main.exe"):
+        if cand.exists():
+            return cand
+    return None
+
+
+def _compile_kalyx(spec_module, out_dir, args) -> List[BackendResult]:
+    """Kōika → Calyx via the verified Kalyx compiler (third path).
+
+    Fail-closed: designs outside kalyx's supported subset, or a missing
+    kalyx build, skip with a clear status instead of emitting wrong RTL.
+    """
+    from isir.lowering.isir_to_kalyx import generate, kalyx_supported
+    design_name = getattr(spec_module, "name", "design")
+    reason = kalyx_supported(spec_module)
+    if reason is not None:
+        logger.warning("Kalyx backend skipped: %s", reason)
+        return [BackendResult(backend="kalyx", success=False,
+                              error_message=f"unsupported: {reason}",
+                              metadata={"design_name": design_name, "skipped": True})]
+    root = Path(__file__).resolve().parents[3]
+    kalyx_bin = _kalyx_binary(root)
+    if kalyx_bin is None:
+        logger.warning("Kalyx binary not found (run install.sh); skipping.")
+        return [BackendResult(backend="kalyx", success=False,
+                              error_message="kalyx not installed",
+                              metadata={"design_name": design_name, "skipped": True})]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    design_v = out_dir / f"{design_name}.kalyx.v"
+    design_v.write_text(generate(spec_module), encoding="utf-8")
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["bash", "-c",
+             f'eval "$(opam env 2>/dev/null)"; "{kalyx_bin}" --file "{design_v}"'],
+            capture_output=True, text=True, timeout=900)
+    except Exception as e:
+        return [BackendResult(backend="kalyx", success=False, error_message=str(e),
+                              metadata={"design_name": design_name})]
+    if proc.returncode != 0:
+        return [BackendResult(
+            backend="kalyx", success=False,
+            error_message=(proc.stderr or proc.stdout or "failed")[-400:],
+            output_file=str(design_v), metadata={"design_name": design_name})]
+    futil = out_dir / f"{design_name}.futil"
+    futil.write_text(proc.stdout, encoding="utf-8")
+    output_file = str(futil)
+    calyx = _calyx_binary()
+    if calyx:
+        import subprocess as _sp
+        r = _sp.run([calyx, "-b", "verilog", str(futil)],
+                    capture_output=True, text=True, timeout=300)
+        if r.returncode == 0:
+            output_file = str(out_dir / f"{design_name}_kalyx.v")
+            Path(output_file).write_text(r.stdout, encoding="utf-8")
+        else:
+            logger.warning("calyx → Verilog failed: %s", (r.stderr or "")[-200:])
+    return [BackendResult(backend="kalyx", success=True,
+                          output_file=output_file,
+                          metadata={"design_name": design_name, "futil": str(futil)})]
+
+
 def _compile_direct(spec_module, out_dir, args) -> List[BackendResult]:
     """Short path: independent ISIR→RTL direct lowering (no Coq/Kōika toolchain)."""
     from isir.lowering.isir_to_rtl_direct import emit as direct_emit
@@ -376,6 +459,41 @@ def _run_differential(spec_module, out_dir, args) -> int:
     # `agreed_long_short` and `long_path_unsupported` are both non-failing outcomes;
     # a genuine divergence or an error is a failure.
     if result.status in ("agreed_long_short", "long_path_unsupported"):
+        return 0
+    return 1
+
+
+def _run_differential3(spec_module, out_dir, args) -> int:
+    """Three-path differential: direct == koika AND direct == kalyx."""
+    from isir.lowering.rtl_differential import diff_design_three
+
+    design = spec_module.name
+    cycles = args.cycles or 8
+    short_dir = out_dir / "rtl_direct"
+    long_dir = out_dir / "rtl"
+    kalyx_dir = out_dir / "rtl_kalyx"
+    logger.info(f"Running three-path differential for '{design}' "
+                f"(cycles={cycles}, seed={args.seed})...")
+    try:
+        result = diff_design_three(spec_module, short_dir, long_dir, kalyx_dir,
+                                   cycles=cycles, seed=args.seed)
+    except Exception as e:
+        logger.error(f"Three-path differential failed: {e}")
+        return 1
+    if args.output_format == "json":
+        print(json.dumps({
+            "design": design, "status": result.status,
+            "observable": result.observable,
+            "short_value": result.short_value, "long_value": result.long_value,
+            "message": result.message,
+        }, indent=2))
+    else:
+        print(f"{design}: {result.status}"
+              + (f" ({result.observable}: short={result.short_value} kalyx={result.long_value})"
+                 if result.observable else "")
+              + (f" \u2014 {result.message}" if result.message else ""))
+    if result.status in ("agreed_three_paths", "kalyx_unsupported",
+                         "kalyx_no_verilog", "long_path_unsupported"):
         return 0
     return 1
 
