@@ -285,6 +285,12 @@ def _pred(pred, widths: Dict[str, int], env: Dict[str, str],
     if isinstance(pred, str):
         if pred in widths and widths[pred] == 1:
             return f"(= {env[pred]} #b1)"
+        if pred.startswith("__primed_"):
+            # Two-state transition operands rewrite (read X) to __primed_X;
+            # a bare boolean primed state is a predicate just like X itself.
+            base = pred[len("__primed_"):]
+            if base in widths and widths[base] == 1:
+                return f"(= {env[pred]} #b1)"
         raise ValueError(f"unsupported bare predicate {pred!r}")
     if not isinstance(pred, list):
         raise ValueError(f"malformed predicate {pred!r}")
@@ -294,9 +300,14 @@ def _pred(pred, widths: Dict[str, int], env: Dict[str, str],
         # a signal as a predicate: 1-bit equality to #b1.
         return f"(= {env[args[0]]} #b1)"
     if op in ("and", "or"):
-        a = _pred(args[0], widths, env, memories=memories, functions=functions)
-        b = _pred(args[1], widths, env, memories=memories, functions=functions)
-        return f"({op} {a} {b})"
+        # n-ary: `(and a b c)` folds like the ISIR expression grammar allows.
+        parts = [_pred(a, widths, env, memories=memories, functions=functions)
+                 for a in args]
+        if not parts:
+            return "true" if op == "and" else "false"
+        if len(parts) == 1:
+            return parts[0]
+        return f"({op} " + " ".join(parts) + ")"
     if op == "not":
         a = _pred(args[0], widths, env, memories=memories, functions=functions)
         return f"(not {a})"

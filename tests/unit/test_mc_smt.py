@@ -873,3 +873,34 @@ def test_transition_property_base_requires_rule_condition():
         parse_isir(Path("examples/fifo/fifo.isir")).module)
     res = run_smt_mc(spec, "write_increments")
     assert res is not None and res["status"] == "proved", res
+
+
+def test_pred_accepts_primed_bool_and_nary_and_or():
+    """Two-state transition operands rewrite (read X) to __primed_X; a bare
+    boolean primed state is a predicate, and and/or are n-ary in ISIR."""
+    from isir.verification.sat_gate.smt_encode import _pred
+
+    widths = {"a": 1, "b": 1, "c": 1}
+    env = {"a": "a", "b": "b", "c": "c", "__primed_a": "an"}
+    assert _pred("__primed_a", widths, env) == "(= an #b1)"
+    assert _pred("(and a b c)", widths, env) == "(and (= a #b1) (= b #b1) (= c #b1))"
+    assert _pred("(or a b c)", widths, env) == "(or (= a #b1) (= b #b1) (= c #b1))"
+
+
+def test_boolean_transition_property_proves():
+    """A transition property on a bool state (bare primed predicate) proves
+    through the two-state SMT transition route."""
+    from isir.verification.mc_smt import run_smt_mc
+
+    mod = isir.SpecModule(name="btrans")
+    mod.inputs.append(isir.Interface(name="go", direction="input", data_type="bool"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="busy", kind="register",
+                                          data_type="bool", initial=False))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="r", condition="true",
+                                        actions=["(write busy (read go))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="go_sets_busy", kind="transition",
+        expression={"kind": "transition", "rule": "r",
+                    "operand": "(implies go (read busy))"}))
+    res = run_smt_mc(mod, "go_sets_busy")
+    assert res is not None and res["status"] == "proved"
