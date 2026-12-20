@@ -613,3 +613,28 @@ class TestReport:
         assert "PASS: a (koika)" in captured.out
         assert "FAIL: b (acl2)" in captured.out
         assert ret == 1
+
+
+def test_transition_property_sat_route_is_accepted(tmp_path):
+    """A transition property is proved by the SMT two-state route.
+
+    isir_to_assert intentionally has no SVA lowering for kind: transition, so
+    the sby route can only produce the non-vacuity ERROR.  The sat verdict
+    must stand without a dual-encoder cross-check (otherwise every transition
+    obligation becomes a dual-encoder disagreement).
+    """
+    import yaml
+
+    doc = yaml.safe_load(open("examples/counter/counter.isir"))
+    doc["module"]["proof_obligations"].append(
+        {"property": "count_increments", "status": "unproved",
+         "engine": "model_checking"})
+    p = tmp_path / "t.isir"
+    p.write_text(yaml.safe_dump(doc, sort_keys=False))
+    args = argparse.Namespace(
+        input=str(p), backend="model_checking", out_dir=str(tmp_path),
+        max_attempts=None, report=None, no_llm=True, show_proof=False,
+        debug=False, perf=False, no_perf=True, perf_stats=False,
+        dry_run=False, no_pareto=True, no_trace_alignment=True,
+        no_reflection=True, output_format="text", mc_route="sat")
+    assert verify_spec(args) == 0

@@ -1007,7 +1007,14 @@ def verify_spec(args: argparse.Namespace) -> int:
                     fallback.append(po)
                     continue
                 logger.info("SMT MC: '%s' -> %s", prop, res.get("status"))
-                if sby_compatible:
+                # Transition properties have no SVA lowering (isir_to_assert
+                # skips them), so the sby route can only return the
+                # non-vacuity ERROR.  The SMT two-state transition check is
+                # their supported route: accept it without a dual-encoder
+                # cross-check (like a memory/arithmetic design).
+                _is_transition = (
+                    _property_kind(spec_module, prop) == "transition")
+                if sby_compatible and not _is_transition:
                     # Keep the obligation for the sby loop: its verdict is the
                     # dual-encoder cross-check (results are merged afterwards).
                     sat_verdicts[prop] = res

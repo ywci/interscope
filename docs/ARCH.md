@@ -9,7 +9,8 @@ interscope/
 │       └── trace_schema.yaml          # JSON Schema for abstract trace YAML (from `isir lift`)
 ├── docs/                              # Design and user documentation
 │   ├── ARCH.md                        # Architecture overview
-│   └── ISIR.md                        # ISIR language reference
+│   ├── ISIR.md                        # ISIR language reference
+│   └── REFINEMENT.md                  # Capability reports, refinement contracts, refinement miter
 ├── examples/                          # Runnable ISIR designs (also used by integration tests)
 ├── scripts/                           # Development utilities
 │   ├── extract_mapping.py             # Extract ISIR mapping from Verilog annotations; PERF‑specific fields
@@ -51,7 +52,8 @@ interscope/
 │       │   ├── koika_to_rtl.py        # ISIR → Verilog synthesis via Kōika's Coq DSL (long path)
 │       │   ├── isir_to_rtl_direct.py  # ISIR → Verilog direct lowering (short path, no Coq/Kōika)
 │       │   ├── rtl_differential.py    # Short‑vs‑long lockstep replay harness
-│       │   └── verify_direct.py       # Direct‑path RTL vs reference‑interpreter checker
+│       │   ├── verify_direct.py       # Direct‑path RTL vs reference‑interpreter checker
+│       │   └── write_conflicts.py     # Write‑conflict candidates (several rules write the same state)
 │       ├── lifting/                   # Lifting passes (simulation → abstract spec)
 │       │   ├── vcd_to_trace.py        # VCD file → trace dialect
 │       │   └── trace_to_isir.py       # trace dialect + mapping → abstract trace YAML
@@ -60,6 +62,8 @@ interscope/
 │       │   ├── model_checker.py       # Wrapper for SymbiYosys (sby), returns duration/details
 │       │   ├── mc_smt.py               # Full‑design SMT model checking (the default `sat` route): induction,
 │       │   │                           #   memory‑aware CTI resolution with blocking, auto‑strengthening, sby fallback
+│       │   ├── refinement_contract.py # Optional state‑map refinement‑contract validation (proof‑artifact gate)
+│       │   ├── refinement_miter.py    # Generic refinement miter (k‑induction state/memory equality proof)
 │       │   ├── simulation.py          # High‑level simulation orchestrator; optional coverage, SimulationReport
 │       │   ├── proof/                 # Theorem proving support
 │       │   │   ├── proof.py           # Abstract ProofResult with iterations, duration, backend, metadata
@@ -123,6 +127,9 @@ interscope/
 │       └── utils/                     # Utility modules
 │           ├── expr.py                # S‑expression engine (parse, evaluate, type check)
 │           ├── logger.py              # Structured logging (console + file, rotation)
+│           ├── capability.py          # Capability‑mode names exposed in report dicts
+│           ├── memory.py              # Memory depth / initial fill / memory_policy helpers
+│           ├── rule_order.py          # Priority‑ordered rule evaluation shared by direct/Koika/ACL2
 │           ├── config_loader.py       # Configuration loading, deep merge, external config file, PERF env overrides
 │           ├── result_types.py        # Standard dataclasses: CompilationReport, VerificationReport, SimulationReport,
 │           │                          # BackendResult, ProofObligationResult, Status
@@ -167,3 +174,7 @@ on the reduced design.
   shadow‑first ranker, and bounded array instantiation.
 - **Live hook**: `proof_skill._try_sat_gate` (config `sat_gating_enabled`) plus
   `record_downstream_failure` whitelist and the `HintRouter` hint lifecycle.
+- **Transition properties**: `kind: transition` obligations are proved by the
+  two‑state SMT transition check (`mc_smt._run_smt_transition_mc`). They skip
+  the sby dual‑encoder cross‑check because `isir_to_assert` has no SVA lowering
+  for them; the sby route still refuses them with the non‑vacuity guard.

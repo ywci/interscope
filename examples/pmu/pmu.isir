@@ -1,0 +1,66 @@
+isir_version: "0.1"
+
+# PMU — event-counter accumulation slice.
+# One 16-bit event counter: accumulate ev_inc while not cleared, clear on ev_clear.
+module:
+  name: pmu
+  version: "0.1"
+  clocks:
+    - name: clk
+      edge: posedge
+  resets:
+    - name: rst
+      polarity: active_high
+      async: false
+      affects: all
+  inputs:
+    - name: ev_inc
+      direction: input
+      type: "bits<4>"
+    - name: ev_clear
+      direction: input
+      type: "bool"
+  outputs: []
+  state:
+    - name: ev_count
+      kind: register
+      type: "bits<16>"
+      initial: 0
+  rules:
+    - name: ev_accumulate
+      condition: (and (not ev_clear) (gt ev_inc 0))
+      action:
+        - (write ev_count (add (read ev_count) ev_inc))
+    - name: ev_reset
+      condition: ev_clear
+      action:
+        - (write ev_count 0)
+  properties:
+    - name: ev_count_bounded
+      kind: invariant
+      expression:
+        kind: always
+        operand: (lt (read ev_count) 65536)
+    - name: ev_accounting
+      kind: transition
+      expression:
+        kind: transition
+        rule: ev_accumulate
+        operand: (implies (and (not ev_clear) (gt ev_inc 0))
+          (eq (read ev_count) (add (prev ev_count) ev_inc)))
+    - name: ev_clear_clears
+      kind: transition
+      expression:
+        kind: transition
+        rule: ev_reset
+        operand: (implies ev_clear (eq (read ev_count) 0))
+  proof_obligations:
+    - property: ev_count_bounded
+      status: unproved
+      engine: model_checking
+    - property: ev_accounting
+      status: unproved
+      engine: model_checking
+    - property: ev_clear_clears
+      status: unproved
+      engine: model_checking
