@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
-
 from isir.dialects.isir import SpecModule
 from isir.lowering.isir_to_rtl_direct import _width_of
 from isir.lowering.smt_refine import expr_to_smt, run_z3

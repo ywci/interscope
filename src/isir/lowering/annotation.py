@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional, Set, Tuple
-
 from isir.dialects.evolving_spec import (
     ErrorClass,
     EvolvingItem,

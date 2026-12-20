@@ -207,6 +207,13 @@ conflict_sets:                               # mutual exclusion groups
 
 **Semantics**:
 - `parallel` : all enabled rules fire simultaneously (default, assumes no conflicting writes).
+  If two enabled rules write the same state (a register, or the same memory) in
+  the same cycle, the **later rule in the evaluation order wins**
+  (last-writer-wins).  The evaluation order is descending `priority`
+  (higher = earlier), ties broken by declaration order; the direct, Kōika and
+  ACL2 lowerings all use that order.  Such overlaps are reported by `compile`
+  as "write-conflict candidates" and make `--strict-write-conflicts` fail the
+  run.
 - `sequential` : rules execute in the given order within one cycle (writes from earlier visible to later).
 - `conflict_free` : at most one rule from each conflict set may fire per cycle; choice is non‑deterministic.
 

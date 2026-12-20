@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
-
 from isir.dialects.evolving_spec import EvolvingItem, EvolvingSpec, VerificationStatus
 from isir.dialects.isir import SpecModule
 from isir.parser.ast import Candidate, Module, OneOf

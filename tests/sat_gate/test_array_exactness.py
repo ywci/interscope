@@ -3,7 +3,6 @@
 import subprocess
 import tempfile
 from pathlib import Path
-
 from isir.verification.sat_gate.smt_array_backend import (
     SmtArrayCapability, probe_capability, smt_mem_decl, smt_mem_read, smt_mem_write,
 )

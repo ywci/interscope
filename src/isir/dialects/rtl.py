@@ -276,6 +276,8 @@ class RTLModuleContainer:
     modules: Dict[str, RTLModule] = field(default_factory=dict)
     mapping: Optional[RTLMapping] = None
     design_name: str = ""
+    # Structured lowering diagnostics (e.g. rules dropped -> REDUCED design).
+    diagnostics: List[Any] = field(default_factory=list)
 
     @property
     def top_module(self) -> Optional[RTLModule]:

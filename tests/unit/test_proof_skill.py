@@ -339,3 +339,27 @@ class TestMCLemmaPreparation(unittest.TestCase):
         self.skill._prepare_model_check_lemmas({"spec_module": mod})
         mock_run.assert_called_once()
         mock_add.assert_not_called()
+
+
+def test_prove_linear_reads_metadata_coq_proof_script():
+    """proof_obligations.metadata.coq_proof_script supplies the initial script
+    when the caller did not pass one."""
+    from isir.verification.proof.proof import ProofResult
+    from isir.verification.proof.proof_skill import LLMProofSkill
+
+    skill = LLMProofSkill.__new__(LLMProofSkill)
+    captured = {}
+
+    def fake_koika(obligation, context, initial_script=None):
+        captured["script"] = initial_script
+        return ProofResult(success=False, error_message="stop")
+
+    skill._prove_koika = fake_koika
+    ob = {"property": "p", "backend": "koika",
+          "metadata": {"coq_proof_script": "Proof. auto. Qed."}}
+    skill._prove_linear(ob, {}, "koika")
+    assert captured["script"] is not None and "auto" in captured["script"]
+
+    captured.clear()
+    skill._prove_linear({"property": "p", "backend": "koika"}, {}, "koika")
+    assert captured["script"] is None

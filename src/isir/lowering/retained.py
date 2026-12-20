@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, Set, Tuple
-
 from isir.dialects.evolving_spec import Finding, RawEvidenceRecord
 from isir.lowering.filters import apply_pinning
 

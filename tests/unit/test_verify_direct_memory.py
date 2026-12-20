@@ -3,9 +3,7 @@
 # verify_direct: memory-state comparison (MEM| lines) and reference memory trace.
 
 import shutil
-
 import pytest
-
 from isir.dialects import isir
 from isir.lowering.verify_direct import _memory_depths, _tb, verify_direct
 from isir.verification.reference_semantics import reference_trace
@@ -53,3 +51,16 @@ def test_reference_trace_collect_memories():
 def test_verify_direct_agrees_with_memory(tmp_path):
     res = verify_direct(_mem_spec(), tmp_path, cycles=4, seed=0)
     assert res.status == "agreed", (res.status, res.message)
+
+
+def test_memory_policy_reflects_reset_coverage():
+    from isir.utils.memory import memory_policy
+    mod = isir.SpecModule(name="mp")
+    mod.state_ops = [isir.SpecStateOp(state_name="m", kind="memory",
+                                      data_type="memory(bits<8>, 4)")]
+    assert memory_policy(mod) == "assume_initialized"
+    mod.resets = [{"name": "rst", "polarity": "active_high", "async": False,
+                   "affects": "all"}]
+    assert memory_policy(mod) == "reset_initialized"
+    plain = isir.SpecModule(name="plain")
+    assert memory_policy(plain) == "none"

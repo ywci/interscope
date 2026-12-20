@@ -8,10 +8,10 @@
 # shape and the flag-gated granting rule purely from the parsed S-expression
 # structure (no regex, no hardcoded coherence constant), so it can be registered
 # as a pluggable proof strategy without polluting the generic flow.
-from pathlib import Path
-import re
-from typing import List, Optional, Tuple
 
+import re
+from pathlib import Path
+from typing import List, Optional, Tuple
 from isir.utils.expr import parse_sexpr
 from isir.utils.logger import get_logger
 

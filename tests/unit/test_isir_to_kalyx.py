@@ -1,3 +1,5 @@
+# tests/unit/test_isir_to_kalyx.py
+
 from isir.dialects import isir
 from isir.lowering.isir_to_kalyx import generate, kalyx_supported
 
@@ -211,3 +213,21 @@ def test_three_way_differential_agrees(tmp_path):
     res = diff_design_three(mod, tmp_path / "rtl_direct", tmp_path / "rtl",
                             tmp_path / "rtl_kalyx", cycles=8, seed=0)
     assert res.status == "agreed_three_paths", (res.status, res.message)
+
+
+def test_differential_memory_observation_status(monkeypatch):
+    from isir.lowering.rtl_differential import _memory_observation
+
+    mod = isir.SpecModule(name="mo")
+    mod.state_ops.append(isir.SpecStateOp(state_name="m", kind="memory",
+                                          data_type="memory(bits<8>, 4)"))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="w", condition="true",
+                                        actions=["(mem_write m 0 1)"]))
+    monkeypatch.delenv("ISIR_KOIKA_MEMORY", raising=False)
+    assert _memory_observation(mod) == "unobserved"
+    monkeypatch.setenv("ISIR_KOIKA_MEMORY", "1")
+    assert _memory_observation(mod) == "observed"
+    plain = isir.SpecModule(name="mo2")
+    plain.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
+                                            data_type="bits<4>", initial=0))
+    assert _memory_observation(plain) == "none"

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from typing import List, Set, Dict, Any
-
 from isir.dialects.evolving_spec import (
     ErrorClass,
     EvidenceSource,

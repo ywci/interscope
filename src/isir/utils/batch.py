@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Callable, List, Optional, TypeVar, Any, Dict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
-
 from isir.utils.logger import get_logger
 
 logger = get_logger(__name__)

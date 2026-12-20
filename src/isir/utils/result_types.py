@@ -118,6 +118,7 @@ class VerificationReport:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "capability": "spec_proof",
             "design_name": self.design_name,
             "backend": self.backend,
             "timestamp": self.timestamp,

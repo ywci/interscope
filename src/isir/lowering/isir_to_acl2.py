@@ -719,7 +719,9 @@ def convert(spec_module: isir.SpecModule) -> acl2.ACL2Module:
                 else:
                     _mm = re.match(r"memory\(.*,\s*(\d+)\)", str(_dt))
                     _d = int(_mm.group(1)) if _mm else None
-            return (f"(make-list {int(_d)} :initial-element 0)" if _d else "nil")
+            from isir.utils.memory import memory_initial_fill
+            return (f"(make-list {int(_d)} :initial-element {memory_initial_fill(_s)})"
+                    if _d else "nil")
 
         _mem_states = [s for s in spec_module.state_ops if s.kind == "memory"]
         mem_inits = " ".join(_mem_init_for(s) for s in _mem_states)

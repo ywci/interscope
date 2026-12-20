@@ -245,3 +245,58 @@ def test_verify_direct_tb_uses_spec_clock_name_and_no_trailing_comma():
     tb = _tb(spec_mod, [], 2)
     assert "@(posedge clock)" in tb and "posedge clk" not in tb
     assert "dut(.clock(clock), .rst(rst));" in tb
+
+
+def test_mc_non_vacuity_errors_flags_no_surviving_rule(monkeypatch):
+    from isir.cli.verify import _mc_non_vacuity_errors
+    from isir.lowering import koika_to_rtl as k
+    from isir.dialects import isir
+    mod = isir.SpecModule(name="nv")
+    mod.rule_ops = [isir.SpecRuleOp(rule_name="r", condition="true",
+                                    actions=["(write x 1)"])]
+    mod.state_ops = [isir.SpecStateOp(state_name="x", kind="register",
+                                      data_type="bits<2>", initial=0)]
+    mod.property_ops = [isir.SpecPropertyOp(prop_name="p", kind="safety",
+        expression={"kind": "always", "operand": "(le (read x) 3)"})]
+    monkeypatch.setattr(k, "_LAST_LOWERED_RULE_COUNT", 0)
+    errs = _mc_non_vacuity_errors(mod, "p", "module nv; endmodule")
+    assert any("no rule body survived" in e for e in errs)
+
+
+def test_mc_non_vacuity_errors_flags_missing_memory(monkeypatch):
+    from isir.cli.verify import _mc_non_vacuity_errors
+    from isir.lowering import koika_to_rtl as k
+    from isir.dialects import isir
+    mod = isir.SpecModule(name="nv")
+    mod.state_ops = [isir.SpecStateOp(state_name="m", kind="memory",
+                                      data_type="memory(bits<8>, 4)")]
+    mod.rule_ops = [isir.SpecRuleOp(rule_name="r", condition="true",
+                                    actions=["(mem_write m 0 1)"])]
+    mod.property_ops = [isir.SpecPropertyOp(prop_name="p", kind="safety",
+        expression={"kind": "always", "operand": "(le (mem_read m 0) 255)"})]
+    monkeypatch.setattr(k, "_LAST_LOWERED_RULE_COUNT", 1)
+    errs = _mc_non_vacuity_errors(mod, "p", "module nv; endmodule")
+    assert any("memory 'm'" in e for e in errs)
+    assert _mc_non_vacuity_errors(mod, "p", "module nv; reg [7:0] Reg_M; endmodule") == []
+
+
+def test_memory_initial_fill_value_is_honoured():
+    """A memory state's declared `initial` is a fill value for every cell."""
+    from isir.dialects import isir
+    from isir.verification.reference_semantics import initial_state
+    from isir.lowering import isir_to_koika
+    from isir.lowering.isir_to_rtl_direct import RtlDirectEmitter
+
+    mod = isir.SpecModule(
+        name="minit", clocks=[{"name": "clk", "edge": "posedge"}],
+        resets=[{"name": "rst", "polarity": "active_high", "async": False,
+                 "affects": "all"}],
+        state_ops=[isir.SpecStateOp(state_name="mem", kind="memory",
+                                    data_type="memory(bits<8>, 2)", initial=5)],
+        rule_ops=[isir.SpecRuleOp(rule_name="w", condition="true",
+                                  actions=["(mem_write mem 0 7)"])])
+    assert initial_state(mod)[1] == {"mem": {0: 5, 1: 5}}
+    km = isir_to_koika.convert(mod)
+    assert "repeat 5 2" in "\n".join(km.state_definitions)
+    text = RtlDirectEmitter(mod).emit_module()
+    assert "mem[mem_reset_idx] <= 5;" in text

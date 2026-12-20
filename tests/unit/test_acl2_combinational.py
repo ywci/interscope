@@ -11,9 +11,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import pytest
 from pathlib import Path
 
-import pytest
 
 @pytest.fixture(autouse=True)
 def _require_acl2_books():

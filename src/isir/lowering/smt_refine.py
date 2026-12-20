@@ -18,7 +18,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-
 from isir.utils.expr import parse_sexpr
 
 

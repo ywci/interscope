@@ -85,3 +85,60 @@ def test_ashr_emits_signed_arithmetic_shift():
     assert "$signed" in out
     assert ">>>" in out
     assert "8'd255" in out  # wrap-back mask at the operand width
+
+
+def test_memory_writes_are_reset_gated():
+    """A rule whose condition is true during reset must not mutate the memory:
+    registers are held at their initial values by reset, and the reference
+    memory starts all-zero."""
+    from isir.dialects.isir import SpecModule, SpecStateOp, SpecRuleOp
+    from isir.lowering.isir_to_rtl_direct import RtlDirectEmitter
+
+    for name, pol, expect in [("rst", "active_high", "if (!rst && grant_w) mem[0] <= 7;"),
+                              ("rst_n", "active_low", "if (rst_n && grant_w) mem[0] <= 7;")]:
+        spec = SpecModule(
+            name="memrst",
+            clocks=[{"name": "clk", "edge": "posedge"}],
+            resets=[{"name": name, "polarity": pol, "async": False, "affects": "all"}],
+            state_ops=[SpecStateOp(state_name="mem", kind="memory",
+                                   data_type="memory(bits<8>, 4)")],
+            rule_ops=[SpecRuleOp(rule_name="w", condition="true",
+                                 actions=["(mem_write mem 0 7)"])])
+        text = RtlDirectEmitter(spec).emit_module()
+        assert expect in text
+
+
+def test_direct_reset_zeroes_memory_arrays():
+    """resets.affects=all resets memory to the zero-filled initial state
+    (matching the reference/Koika initial memory)."""
+    from isir.dialects.isir import SpecModule, SpecStateOp, SpecRuleOp
+    from isir.lowering.isir_to_rtl_direct import RtlDirectEmitter
+
+    spec = SpecModule(
+        name="mrst",
+        clocks=[{"name": "clk", "edge": "posedge"}],
+        resets=[{"name": "rst", "polarity": "active_high", "async": False, "affects": "all"}],
+        state_ops=[SpecStateOp(state_name="mem", kind="memory",
+                               data_type="memory(bits<8>, 2)")],
+        rule_ops=[SpecRuleOp(rule_name="w", condition="true",
+                             actions=["(mem_write mem 0 7)"])])
+    text = RtlDirectEmitter(spec).emit_module()
+    assert "for (mem_reset_idx = 0; mem_reset_idx < 2;" in text
+    assert "mem[mem_reset_idx] <= 0;" in text
+
+
+def test_direct_reset_affects_list_skips_memory():
+    from isir.dialects.isir import SpecModule, SpecStateOp, SpecRuleOp
+    from isir.lowering.isir_to_rtl_direct import RtlDirectEmitter
+
+    spec = SpecModule(
+        name="mrst2",
+        clocks=[{"name": "clk", "edge": "posedge"}],
+        resets=[{"name": "rst", "polarity": "active_high", "async": False,
+                 "affects": ["other"]}],
+        state_ops=[SpecStateOp(state_name="mem", kind="memory",
+                               data_type="memory(bits<8>, 2)")],
+        rule_ops=[SpecRuleOp(rule_name="w", condition="true",
+                             actions=["(mem_write mem 0 7)"])])
+    text = RtlDirectEmitter(spec).emit_module()
+    assert "mem_reset_idx" not in text

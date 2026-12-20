@@ -3,7 +3,6 @@
 # Combinational-property differential: reference eval of operand vs reference.
 
 from pathlib import Path
-
 from isir.lowering.ast_to_isir import convert_ast_to_isir_module
 from isir.parser.parser import parse_isir
 from isir.verification.combinational_check import check_combinational_properties

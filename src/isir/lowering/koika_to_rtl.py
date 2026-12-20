@@ -20,6 +20,38 @@ from isir.utils.config_loader import get_project_root
 
 logger = get_logger(__name__)
 
+from dataclasses import dataclass
+
+
+@dataclass
+class LoweringDiagnostic:
+    """A rule/op dropped during lowering: the model checker sees a REDUCED design."""
+    design: str
+    item: str          # rule / rule:dest
+    op: str
+    reason: str
+    kind: str = "rule_dropped"
+
+
+_LOWERING_DIAGNOSTICS: List[LoweringDiagnostic] = []
+
+
+def get_lowering_diagnostics() -> List[LoweringDiagnostic]:
+    """Diagnostics of the most recent `_generate_coq_design` call."""
+    return list(_LOWERING_DIAGNOSTICS)
+
+
+def clear_lowering_diagnostics() -> None:
+    _LOWERING_DIAGNOSTICS.clear()
+
+
+_LAST_LOWERED_RULE_COUNT = 0
+
+
+def get_last_lowered_rule_count() -> int:
+    """Number of merged rule bodies that survived the most recent lowering."""
+    return _LAST_LOWERED_RULE_COUNT
+
 # Blackbox (uninterpreted) function names for the current design; used by
 # `_coq_bits_expr` to emit `extcall` for external calls.  Kōika's `extcall`
 # signature is `Sig 1` (single argument), so only single-argument blackboxes are
@@ -27,6 +59,23 @@ logger = get_logger(__name__)
 _BLACKBOX_NAMES = set()
 _MULTIARG_BLACKBOXES = set()
 _BLACKBOX_SIGNATURES: Dict[str, Dict[str, Any]] = {}
+# Opt-in (Option A) Kōika memory-array lowering.  Memories are emitted as
+# array_t registers; dynamic mem_read/mem_write are expanded over constants.
+_ENABLE_MEMORY_LOWERING = os.environ.get("ISIR_KOIKA_MEMORY") == "1"
+_MEM_SHAPES: Dict[str, Tuple[int, int]] = {}
+
+
+def _memory_shape(state):
+    """(element width, depth) for a memory state, or None (dict or string type)."""
+    dt = getattr(state, "data_type", "")
+    if isinstance(dt, dict):
+        if dt.get("type") == "memory" and dt.get("depth"):
+            em = re.match(r"(?:bits<)?(\d+)(?:>)?$", str(dt.get("elem", "")))
+            if em:
+                return (int(em.group(1)), int(dt["depth"]))
+        return None
+    mm = re.match(r"memory\(bits<(\d+)>,\s*(\d+)\)", str(dt))
+    return (int(mm.group(1)), int(mm.group(2))) if mm else None
 
 
 class KoikaToRTLError(Exception):
@@ -68,6 +117,7 @@ def convert(
     coq_file = output_dir / f"{design_name}.v"
     logger.info("Generating Kōika Coq file for '%s'", design_name)
     coq_code = _generate_coq_design(internal_spec, params, diff_ops=diff_ops)
+    _diagnostics = get_lowering_diagnostics()
     coq_file.write_text(coq_code, encoding="utf-8")
 
     # 2. Locate (or build) the Kōika Coq library
@@ -220,7 +270,8 @@ def convert(
         json.dump(mapping.to_json(), f, indent=2)
 
     rtl_module = rtl.RTLModule(name=design_name, raw_verilog=modified_verilog, file_path=verilog_path)
-    return rtl.RTLModuleContainer(modules={design_name: rtl_module}, mapping=mapping, design_name=design_name)
+    return rtl.RTLModuleContainer(modules={design_name: rtl_module}, mapping=mapping, design_name=design_name,
+                                  diagnostics=list(_diagnostics))
 
 
 def _internalize_inputs(spec_module: isir.SpecModule) -> isir.SpecModule:
@@ -379,7 +430,7 @@ def _first_unsupported_op(expr: Any) -> Optional[str]:
     """Return the first operator that `_has_unsupported_ops` would reject."""
     if isinstance(expr, list) and len(expr) > 0:
         op = expr[0]
-        if op in ("mem_read", "mem_write", "slice", "mul", "mul_full", "div", "mod", "ashr"):
+        if op in ("mem_read", "mem_write", "slice", "mul", "mul_full", "div", "mod"):
             return op
         if op in _MULTIARG_BLACKBOXES:
             return op
@@ -422,9 +473,13 @@ def _has_unsupported_ops(expr: Any, diff_ops: bool = False) -> bool:
     """Return True if the expression contains operators that cannot be lowered."""
     if isinstance(expr, list) and len(expr) > 0:
         op = expr[0]
-        if op in ("mem_read", "mul", "mul_full", "div", "ashr"):
+        if op == "mem_read":
+            return not _ENABLE_MEMORY_LOWERING
+        if op == "mem_write":
+            return (not _ENABLE_MEMORY_LOWERING) and (not diff_ops)
+        if op in ("mul", "mul_full", "div"):
             return True
-        if not diff_ops and op in ("mem_write", "slice", "mod"):
+        if not diff_ops and op in ("slice", "mod"):
             return True
         if op in _MULTIARG_BLACKBOXES:
             return True
@@ -441,15 +496,60 @@ def _collect_reads(expr: Any, acc: Optional[set] = None) -> set:
     if isinstance(expr, list):
         if expr and expr[0] == "read" and len(expr) > 1 and isinstance(expr[1], str):
             acc.add(expr[1])
+        if expr and expr[0] == "mem_read" and len(expr) > 1 and isinstance(expr[1], str):
+            acc.add(expr[1])
         for a in expr:
             _collect_reads(a, acc)
     return acc
 
 
+def _memory_state_referenced(spec_module: isir.SpecModule, name: str,
+                             functions: Any = None) -> bool:
+    """True if any rule/property/directive text uses mem_read/mem_write on name."""
+    pat = re.compile(r"\(mem_(?:read|write)\s+" + re.escape(name) + r"\b")
+    texts = []
+    for r in getattr(spec_module, "rule_ops", []) or []:
+        texts.append(r.condition or "true")
+        texts.extend(r.actions)
+    for p in getattr(spec_module, "property_ops", []) or []:
+        texts.append(str(getattr(p, "expression", "")))
+    for d in getattr(spec_module, "directive_ops", []) or []:
+        texts.append(str(getattr(d, "expression", "")))
+    for text in texts:
+        if functions:
+            try:
+                text = unfold_user_functions(text, functions)
+            except Exception:
+                pass
+        if pat.search(str(text)):
+            return True
+    return False
+
+
 def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], diff_ops: bool = False) -> str:
     registers = [s for s in spec_module.state_ops if s.kind == "register"]
-
+    global _MEM_SHAPES
+    _MEM_SHAPES = {}
+    _LOWERING_DIAGNOSTICS.clear()
+    memory_states = []
+    for _ms in spec_module.state_ops:
+        if _ms.kind == "memory":
+            _shape = _memory_shape(_ms)
+            if _shape:
+                memory_states.append(_ms)
+                if _ENABLE_MEMORY_LOWERING:
+                    # Only when the flag is on: the mem_write branch keys off
+                    # _MEM_SHAPES and would reference an undeclared Reg_<mem>.
+                    _MEM_SHAPES[_ms.state_name] = _shape
     functions = getattr(spec_module, "functions", None) or []
+    if _ENABLE_MEMORY_LOWERING and memory_states:
+        # Do not pay for unused array state: with 1024-entry arrays even an
+        # unreferenced declaration made the Kōika compile time out (>300 s).
+        memory_states = [
+            s for s in memory_states
+            if _memory_state_referenced(spec_module, s.state_name, functions)
+        ]
+        registers = registers + memory_states
     blackboxes = []
     for f in functions:
         name = f.get("name") if isinstance(f, dict) else getattr(f, "name", None)
@@ -473,7 +573,8 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
         and len((f.get("params", []) if isinstance(f, dict) else getattr(f, "params", []))) != 1
     }
     flattened_rules: List[Tuple[str, str, str, Any]] = []
-    for rule in spec_module.rule_ops:
+    from isir.utils.rule_order import ordered_rules
+    for rule in ordered_rules(spec_module):
         ridx = 0
         # Unfold user functions in the rule's condition so the Coq DSL sees only
         # primitive operators.
@@ -483,10 +584,14 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
         except ExprError:
             cond_parsed = None
         if cond_parsed is not None and _has_unsupported_ops(cond_parsed, diff_ops=diff_ops):
+            _op = str(_first_unsupported_op(cond_parsed))
             logger.warning(
                 "MC design: dropping rule '%s' — condition uses unsupported op '%s'. "
                 "The model checker runs on a REDUCED design.",
-                rule.rule_name, _first_unsupported_op(cond_parsed))
+                rule.rule_name, _op)
+            _LOWERING_DIAGNOSTICS.append(LoweringDiagnostic(
+                design=spec_module.name, item=rule.rule_name, op=_op,
+                reason="rule condition uses unsupported op"))
             continue
         for action_str in rule.actions:
             try:
@@ -501,13 +606,38 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
                     # Skip memory ops and unsupported arithmetic AFTER inlining, so
                     # an unsupported op inside a user-function body is also caught.
                     if _has_unsupported_ops(expr_val, diff_ops=diff_ops):
+                        _op = str(_first_unsupported_op(expr_val))
                         logger.warning(
                             "MC design: dropping write to '%s' in rule '%s' — "
                             "unsupported op '%s'. The model checker runs on a REDUCED design.",
-                            dest, rule.rule_name, _first_unsupported_op(expr_val))
+                            dest, rule.rule_name, _op)
+                        _LOWERING_DIAGNOSTICS.append(LoweringDiagnostic(
+                            design=spec_module.name, item=f"{rule.rule_name}:{dest}",
+                            op=_op, reason="write expression uses unsupported op"))
                         continue
                     flattened_rules.append((sub, condition, dest, expr_val))
                     ridx += 1
+            elif (isinstance(parsed, list) and len(parsed) == 4
+                  and parsed[0] == "mem_write" and isinstance(parsed[1], str)
+                  and parsed[1] in _MEM_SHAPES):
+                dest = parsed[1]
+                sub = f"{rule.rule_name}_memact_{ridx}"
+                idx_val = parse_sexpr(unfold_user_functions(parsed[2], functions))
+                data_val = parse_sexpr(unfold_user_functions(parsed[3], functions))
+                if (_has_unsupported_ops(idx_val, diff_ops=diff_ops)
+                        or _has_unsupported_ops(data_val, diff_ops=diff_ops)):
+                    _op = str(_first_unsupported_op(idx_val)
+                              or _first_unsupported_op(data_val))
+                    logger.warning(
+                        "MC design: dropping mem_write to '%s' in rule '%s' — "
+                        "unsupported index/data expression.", dest, rule.rule_name)
+                    _LOWERING_DIAGNOSTICS.append(LoweringDiagnostic(
+                        design=spec_module.name, item=f"{rule.rule_name}:{dest}",
+                        op=_op, reason="mem_write index/data expression uses unsupported op"))
+                    continue
+                flattened_rules.append(
+                    (sub, condition, dest, ["memwrite", dest, idx_val, data_val]))
+                ridx += 1
 
     # Merge multiple writes to the same register into ONE sub-rule with a nested
     # `ite` (last writer wins).  The Kōika `|>` scheduler drops the second write
@@ -575,15 +705,22 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
     lines.append("Definition RegT (reg : reg_t) : type := match reg with")
     reg_widths = {}
     for r in registers:
-        # Resolve parameters before computing width
-        resolved_type = _resolve_type(r.data_type, params)
-        w = _safe_width(resolved_type)
-        reg_widths[_reg_ctor(r.state_name)] = w
-        lines.append(f"  | {_reg_ctor(r.state_name)} => bits_t {w}")
+        if r.kind == "memory":
+            ew, dp = _MEM_SHAPES[r.state_name]
+            reg_widths[_reg_ctor(r.state_name)] = ew * dp
+            lines.append(f"  | {_reg_ctor(r.state_name)} => bits_t {ew * dp}")
+        else:
+            # Resolve parameters before computing width
+            resolved_type = _resolve_type(r.data_type, params)
+            w = _safe_width(resolved_type)
+            reg_widths[_reg_ctor(r.state_name)] = w
+            lines.append(f"  | {_reg_ctor(r.state_name)} => bits_t {w}")
     if not registers:
         lines.append("  | Dummy => bits_t 32")
     lines.append("  end.\n")
 
+    global _LAST_LOWERED_RULE_COUNT
+    _LAST_LOWERED_RULE_COUNT = len(flattened_rules)
     lines.append("Inductive rule_name_t :=")
     if flattened_rules:
         lines.append("  | Step_merged")
@@ -636,6 +773,9 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
 
     lines.append("Definition initial_r (reg : reg_t) : RegT reg := match reg return RegT reg with")
     for r in registers:
+        if r.kind == "memory":
+            lines.append(f"  | {_reg_ctor(r.state_name)} => (value_of_bits (Bits.zero))")
+            continue
         init_val = r.initial if r.initial is not None else (0 if r.data_type != "bool" else False)
         w = reg_widths[_reg_ctor(r.state_name)]
         if isinstance(init_val, bool):
@@ -702,20 +842,50 @@ def _infer_expr_width(expr: Any, reg_widths: dict) -> int:
         op = expr[0]
         if op == 'read' and len(expr) > 1:
             return reg_widths.get(_reg_ctor(expr[1]), 32)
-        if op in ('add', 'sub', 'and', 'or', 'band', 'bor', 'land', 'lor', 'not', 'ite', 'min', 'max'):
+        if op == 'mem_read' and len(expr) > 2:
+            return _MEM_SHAPES.get(expr[1], (32, 0))[0]
+        if op == 'memwrite' and len(expr) > 3:
+            ew, dp = _MEM_SHAPES.get(expr[1], (32, 1))
+            return ew * dp
+        if op in ('shl', 'lshift', 'shr', 'rshift', 'ashr') and len(expr) > 2:
+            return _infer_expr_width(expr[1], reg_widths)
+        if op == 'concat' and len(expr) > 2:
+            _hw = _infer_expr_width(expr[1], reg_widths)
+            _lw = expr[3] if len(expr) > 3 and isinstance(expr[3], int) else 8
+            return _hw + _lw
+        if op in ('add', 'sub', 'and', 'or', 'xor', 'band', 'bor', 'land', 'lor', 'not', 'ite', 'min', 'max'):
             ws = [_infer_expr_width(arg, reg_widths) for arg in expr[1:]]
-            ws = [w for w in ws if w != 32]
             if ws:
                 # The operand width is the MAX over the operands (a wide
                 # literal next to a narrow register must widen the operation,
                 # not truncate the literal).
                 return max(ws)
-        if op == 'slice' and len(expr) > 2:
+        if op == 'slice' and len(expr) > 3:
             try:
-                return int(expr[1]) - int(expr[2]) + 1
+                # (slice subject high low): width = high - low + 1
+                return int(expr[2]) - int(expr[3]) + 1
             except (ValueError, TypeError):
                 pass
     return 32
+
+
+def _packed_mem_offset(idx_off: str, ew: int, offw: int) -> str:
+    """Compute idx_off * ew at width offw using shift-and-add only.
+
+    A Kōika multiply widens the result, which then fails the offset-width
+    requirement of UIndexedSlice.  Left shifts preserve width, so decompose the
+    constant element width into powers of two and add the shifted terms.
+    """
+    terms = []
+    for bit in range(ew.bit_length()):
+        if (ew >> bit) & 1:
+            if bit == 0:
+                terms.append(idx_off)
+            else:
+                terms.append(f"({idx_off} << |{offw}`d{bit}|)")
+    if len(terms) == 1:
+        return terms[0]
+    return "(" + " + ".join(terms) + ")"
 
 
 def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
@@ -755,6 +925,31 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
         raise ExprError(
             f"Register '{args[0]}' ({rw} bits) read in a narrower "
             f"{current_width}-bit context")
+
+    if op == 'concat' and len(args) in (2, 3):
+        hw = _infer_expr_width(args[0], reg_widths)
+        lw = args[2] if len(args) == 3 else 8
+        h = _coq_bits_expr(args[0], reg_widths, hw)
+        l = _coq_bits_expr(args[1], reg_widths, lw)
+        body = f"({h} ++ {l})"
+        if hw + lw == current_width:
+            return body
+        if hw + lw < current_width:
+            return f"zeroExtend({body}, {current_width})"
+        raise ExprError(
+            f"concat ({hw + lw} bits) in a narrower {current_width}-bit context")
+
+    if op in ('shl', 'lshift', 'shr', 'rshift', 'ashr'):
+        w = _infer_expr_width(args[0], reg_widths)
+        if w == 32:
+            w = current_width
+        w = min(w, current_width)
+        a = _coq_bits_expr(args[0], reg_widths, w)
+        b = _coq_bits_expr(args[1], reg_widths, w)
+        sym = ('<<' if op in ('shl', 'lshift')
+               else ('>>' if op in ('shr', 'rshift') else '>>>'))
+        body = f"({a} {sym} {b})"
+        return f"zeroExtend({body}, {current_width})" if w < current_width else body
 
     if op in ('add', 'sub'):
         sym = {'add': '+', 'sub': '-'}[op]
@@ -872,6 +1067,55 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
                 return res
             return f"({src} [ {off} :+ {current_width} ])"
         raise ExprError(f"Unsupported mod divisor: {args[1:]}")
+
+    elif op == 'mem_read' and len(args) == 2:
+        mem, idx = args
+        ew, dp = _MEM_SHAPES[mem]
+        iw = max(1, _infer_expr_width(idx, reg_widths))
+        idx_coq = _coq_bits_expr(idx, reg_widths, iw)
+        total = ew * dp
+        offw = max(1, (total - 1).bit_length())
+        if iw == offw:
+            idx_off = idx_coq
+        elif iw < offw:
+            idx_off = f"zeroExtend({idx_coq}, {offw})"
+        else:
+            _slw = iw.bit_length() - 1  # Koika IndexedSlice offset: bits_t (log2 iw)
+            idx_off = f"({idx_coq} [ |{_slw}`d0| :+ {offw} ])"
+        off = idx_off if ew == 1 else _packed_mem_offset(idx_off, ew, offw)
+        expr_coq = f"(read0({_reg_ctor(mem)}) [ {off} :+ {ew} ])"
+        if ew == current_width:
+            return expr_coq
+        if ew < current_width:
+            return f"zeroExtend({expr_coq}, {current_width})"
+        raise ExprError(
+            f"memory '{mem}' element ({ew} bits) read in a wider "
+            f"{current_width}-bit context")
+
+    elif op == 'memwrite' and len(args) == 3:
+        mem, idx, val = args
+        ew, dp = _MEM_SHAPES[mem]
+        iw = max(1, _infer_expr_width(idx, reg_widths))
+        idx_coq = _coq_bits_expr(idx, reg_widths, iw)
+        val_coq = _coq_bits_expr(val, reg_widths, ew)
+        total = ew * dp
+        offw = max(1, (total - 1).bit_length())
+        if iw == offw:
+            idx_off = idx_coq
+        elif iw < offw:
+            idx_off = f"zeroExtend({idx_coq}, {offw})"
+        else:
+            _slw = iw.bit_length() - 1  # Koika IndexedSlice offset: bits_t (log2 iw)
+            idx_off = f"({idx_coq} [ |{_slw}`d0| :+ {offw} ])"
+        off = idx_off if ew == 1 else _packed_mem_offset(idx_off, ew, offw)
+        base = f"read0({_reg_ctor(mem)})"
+        mask = _coq_bits_expr((1 << ew) - 1, reg_widths, total)
+        val_ext = val_coq if ew == total else f"zeroExtend({val_coq}, {total})"
+        # Kōika shifts require equal operand widths: widen the offset to total.
+        off_t = off if offw == total else f"zeroExtend({off}, {total})"
+        # Clear the field (AND with the inverted field mask) then OR the value.
+        cleared = f"({base} && (! ({mask} << {off_t})))"
+        return f"({cleared} || ({val_ext} << {off_t}))"
 
     elif op in ('slice', 'mul', 'mul_full'):
         raise ExprError(f"Unsupported operator (should have been skipped): {op}")

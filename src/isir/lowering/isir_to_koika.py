@@ -1137,7 +1137,9 @@ def convert(spec_module: isir.SpecModule) -> koika.KoikaModule:
             else:
                 m = re.match(r"memory\(.*,\s*(\d+)\)", str(mem.data_type))
                 mem_depth = int(m.group(1)) if m else 0
-        init_vals.append(f"(repeat 0 {int(mem_depth)})" if mem_depth else "nil")
+        from isir.utils.memory import memory_initial_fill
+        _fill = memory_initial_fill(mem)
+        init_vals.append(f"(repeat {int(_fill)} {int(mem_depth)})" if mem_depth else "nil")
     init_expr = "(mkState " + " ".join(init_vals) + ")"
     state_defs.append("(* Initial state *)")
     state_defs.append(f"Definition initial_state : state := {init_expr}.")

@@ -302,3 +302,12 @@ class TestMergeStatuses:
 
     def test_error_priority(self):
         assert merge_statuses([Status.PASS, Status.TIMEOUT, Status.ERROR]) is Status.ERROR
+
+
+def test_capability_vocabulary_and_report_field():
+    from isir.utils import capability as cap
+
+    assert set(cap.ALL) == {"spec_proof", "lowering_differential",
+                            "trace_conformance", "refinement_contract"}
+    vr = VerificationReport("d", "k")
+    assert vr.to_dict()["capability"] == "spec_proof"

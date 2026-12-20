@@ -279,3 +279,160 @@ def test_unsupported_op_warns_reduced_design(caplog):
     with caplog.at_level(logging.WARNING):
         _generate_coq_design(mod, {})
     assert any("REDUCED" in r.message for r in caplog.records)
+
+
+def test_option_a_memory_lowering_gate_and_code(monkeypatch):
+    """ISIR_KOIKA_MEMORY=1 lets Kōika lower mem_read/mem_write to array_t ops."""
+    from isir.utils.expr import parse_sexpr
+
+    mod = isir.SpecModule(name="memopt")
+    mod.state_ops = [
+        isir.SpecStateOp(state_name="ptr", kind="register", data_type="bits<2>", initial=0),
+        isir.SpecStateOp(state_name="y", kind="register", data_type="bits<8>", initial=0),
+        isir.SpecStateOp(state_name="m", kind="memory",
+                         data_type={"type": "memory", "elem": "bits<8>", "depth": 4}),
+    ]
+    mod.rule_ops = [isir.SpecRuleOp(rule_name="st", condition="true",
+                                    actions=["(mem_write m (read ptr) 5)",
+                                             "(write y (mem_read m (read ptr)))"])]
+    assert koika_to_rtl._has_unsupported_ops(parse_sexpr("(mem_read m (read ptr))"))
+    assert koika_to_rtl._has_unsupported_ops(parse_sexpr("(mem_write m (read ptr) 5)"))
+
+    monkeypatch.setattr(koika_to_rtl, "_ENABLE_MEMORY_LOWERING", True)
+    assert not koika_to_rtl._has_unsupported_ops(parse_sexpr("(mem_read m (read ptr))"))
+    coq = _generate_coq_design(mod, {})
+    assert "| Reg_M => bits_t 32" in coq
+    assert "read0(Reg_M) [" in coq
+    assert "(! (|32`d255|" in coq
+
+
+def test_differential_memory_compare_only_with_option_a(monkeypatch):
+    """The differential testbench compares memories only when Option A is on."""
+    from isir.lowering import rtl_differential as rd
+
+    mod = isir.SpecModule(name="memdiff")
+    mod.state_ops = [
+        isir.SpecStateOp(state_name="ptr", kind="register", data_type="bits<2>", initial=0),
+        isir.SpecStateOp(state_name="m", kind="memory",
+                         data_type={"type": "memory", "elem": "bits<8>", "depth": 4}),
+    ]
+    mod.rule_ops = [isir.SpecRuleOp(rule_name="st", condition="true",
+                                    actions=["(mem_write m (read ptr) 5)"])]
+    tb_off = rd._generate_testbench(mod, "sh", "lg", 2, 0)
+    assert "short_path.m[" not in tb_off
+    monkeypatch.setenv("ISIR_KOIKA_MEMORY", "1")
+    tb_on = rd._generate_testbench(mod, "sh", "lg", 2, 0)
+    assert "short_path.m[0]" in tb_on and "long_path.Reg_M[" in tb_on
+
+
+def test_shift_ops_lower_to_koika_dsl():
+    """shl/shr (and their lshift/rshift aliases) map to << / >>, ashr to >>>."""
+    from isir.utils.expr import parse_sexpr
+    from isir.lowering.koika_to_rtl import _coq_bits_expr, _infer_expr_width, _reg_ctor
+    w = {_reg_ctor("x"): 8}
+    assert _coq_bits_expr(parse_sexpr("(shl (read x) 2)"), w, 8) == "(read0(Reg_X) << |8`d2|)"
+    assert _coq_bits_expr(parse_sexpr("(shr (read x) 2)"), w, 8) == "(read0(Reg_X) >> |8`d2|)"
+    assert _coq_bits_expr(parse_sexpr("(ashr (read x) 1)"), w, 8) == "(read0(Reg_X) >>> |8`d1|)"
+    assert _coq_bits_expr(parse_sexpr("(lshift (read x) 1)"), w, 8) == "(read0(Reg_X) << |8`d1|)"
+    assert _coq_bits_expr(parse_sexpr("(rshift (read x) 1)"), w, 8) == "(read0(Reg_X) >> |8`d1|)"
+    assert _infer_expr_width(parse_sexpr("(shl (read x) 7)"), w) == 8
+    assert not koika_to_rtl._has_unsupported_ops(parse_sexpr("(ashr (read x) 1)"))
+
+
+def test_32bit_width_inference_not_treated_as_unknown():
+    """A real 32-bit operand must not be filtered out as the 'unknown default'
+    (regression: `(add (read x) 1)` on a 32-bit register inferred width 1)."""
+    from isir.utils.expr import parse_sexpr
+    from isir.lowering.koika_to_rtl import _coq_bits_expr, _infer_expr_width, _reg_ctor
+    w = {_reg_ctor("x"): 32}
+    assert _infer_expr_width(parse_sexpr("(add (read x) 1)"), w) == 32
+    assert _coq_bits_expr(parse_sexpr("(add (read x) 1)"), w, 32) == "(read0(Reg_X) + |32`d1|)"
+
+
+def test_concat_lowering_and_width():
+    """(concat hi lo [lw]) lowers to Kōika's `++` with width hi+lw (default lw=8)."""
+    from isir.utils.expr import parse_sexpr
+    from isir.lowering.koika_to_rtl import _coq_bits_expr, _infer_expr_width, _reg_ctor
+    w = {_reg_ctor("a"): 4, _reg_ctor("b"): 4, _reg_ctor("x"): 8}
+    e = parse_sexpr("(concat (read a) (read b) 4)")
+    assert _infer_expr_width(e, w) == 8
+    assert _coq_bits_expr(e, w, 8) == "(read0(Reg_A) ++ read0(Reg_B))"
+    e2 = parse_sexpr("(concat (read a) (read b))")
+    assert _infer_expr_width(e2, w) == 12
+
+
+def test_slice_width_inference_uses_declared_bounds():
+    """Regression: _infer_expr_width(slice) indexed expr[1] (the subject) instead
+    of the high bound, so slices always fell back to width 32."""
+    from isir.utils.expr import parse_sexpr
+    from isir.lowering.koika_to_rtl import _infer_expr_width, _reg_ctor
+    w = {_reg_ctor("x"): 8}
+    assert _infer_expr_width(parse_sexpr("(slice (read x) 7 4)"), w) == 4
+
+
+def test_differential_state_compare_normalizes_short_x_to_zero(monkeypatch):
+    from isir.lowering import rtl_differential as rd
+
+    mod = isir.SpecModule(name="xtest")
+    mod.state_ops = [isir.SpecStateOp(state_name="d", kind="register", data_type="bits<8>", initial=0)]
+    tb = rd._generate_testbench(mod, "sh", "lg", 2, 0)
+    assert "((^short_path.d === 1'bx) ? 0 : short_path.d)" in tb
+
+
+def test_option_a_skips_unreferenced_memory_states(monkeypatch):
+    """With Option A on, only memories referenced by rules/properties get an
+    array_t register (an unused 1024-entry array otherwise costs >300 s)."""
+    from isir.lowering import koika_to_rtl as k
+
+    mod = isir.SpecModule(name="memref")
+    mod.state_ops = [
+        isir.SpecStateOp(state_name="ptr", kind="register", data_type="bits<2>", initial=0),
+        isir.SpecStateOp(state_name="used", kind="memory",
+                         data_type={"type": "memory", "elem": "bits<8>", "depth": 4}),
+        isir.SpecStateOp(state_name="unused", kind="memory",
+                         data_type={"type": "memory", "elem": "bits<8>", "depth": 4}),
+    ]
+    mod.rule_ops = [isir.SpecRuleOp(rule_name="st", condition="true",
+                                    actions=["(mem_write used (read ptr) 5)"])]
+    monkeypatch.setattr(k, "_ENABLE_MEMORY_LOWERING", True)
+    assert k._memory_state_referenced(mod, "used")
+    assert not k._memory_state_referenced(mod, "unused")
+    coq = _generate_coq_design(mod, {})
+    assert "| Reg_Used => bits_t 32" in coq
+    assert "Reg_Unused" not in coq
+
+
+def test_lowering_diagnostics_record_dropped_mem_read():
+    """A dropped rule/write is recorded as a structured lowering diagnostic."""
+    from isir.lowering import koika_to_rtl as k
+
+    mod = isir.SpecModule(name="vacd")
+    mod.state_ops = [
+        isir.SpecStateOp(state_name="c", kind="register", data_type="bits<4>", initial=0),
+        isir.SpecStateOp(state_name="m", kind="memory",
+                         data_type={"type": "memory", "elem": "bits<8>", "depth": 4}),
+    ]
+    mod.rule_ops = [isir.SpecRuleOp(rule_name="r", condition="true",
+                                    actions=["(write c (mem_read m 0))"])]
+    k._generate_coq_design(mod, {})
+    diags = k.get_lowering_diagnostics()
+    assert diags and any(d.op == "mem_read" for d in diags)
+    d = diags[0]
+    assert d.design == "vacd" and d.kind == "rule_dropped"
+    assert d.item == "r:c"
+    assert d.reason
+
+    clean = isir.SpecModule(name="clean")
+    clean.state_ops = [isir.SpecStateOp(state_name="c", kind="register",
+                                        data_type="bits<4>", initial=0)]
+    clean.rule_ops = [isir.SpecRuleOp(rule_name="r", condition="true",
+                                      actions=["(write c (add (read c) 1))"])]
+    k._generate_coq_design(clean, {})
+    assert k.get_lowering_diagnostics() == []
+
+
+def test_rtl_container_carries_lowering_diagnostics():
+    """Lowering diagnostics are attached to the conversion result."""
+    from isir.dialects import rtl
+    c = rtl.RTLModuleContainer()
+    assert c.diagnostics == []

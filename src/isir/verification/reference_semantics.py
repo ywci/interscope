@@ -114,9 +114,15 @@ def reference_step(spec: SpecModule, state: Dict[str, Any], inputs: Dict[str, An
 def initial_state(spec: SpecModule) -> Tuple[Dict[str, Any], Dict[str, Dict[int, Any]]]:
     state: Dict[str, Any] = {}
     memories: Dict[str, Dict[int, Any]] = {}
+    from isir.utils.memory import memory_depth, memory_initial_fill
     for s in spec.state_ops:
         if s.kind == "memory":
-            memories[s.state_name] = {}
+            _fill = memory_initial_fill(s)
+            if _fill:
+                _d = memory_depth(s.data_type)
+                memories[s.state_name] = {i: _fill for i in range(_d)}
+            else:
+                memories[s.state_name] = {}
         else:
             init = s.initial
             if init is None:

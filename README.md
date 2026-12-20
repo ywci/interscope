@@ -26,6 +26,7 @@ The project provides:
 |----------|----------|
 | [`docs/ISIR.md`](docs/ISIR.md) | ISIR language reference: syntax, semantics, dialects, and versioning. |
 | [`docs/ARCH.md`](docs/ARCH.md) | Architecture overview: parser, lowering passes, verification engines, and PERF. |
+| [`docs/REFINEMENT.md`](docs/REFINEMENT.md) | Capability report fields, refinement-contract validation, and the refinement miter. |
 | [`conf/config.yaml`](conf/config.yaml) | User-editable configuration (LLM provider, PERF, model-checking, simulation, synthesis). |
 | [`conf/schemas/isir_schema.yaml`](conf/schemas/isir_schema.yaml) | JSON Schema for `.isir` input files. |
 | [`conf/schemas/trace_schema.yaml`](conf/schemas/trace_schema.yaml) | JSON Schema for abstract trace YAML produced by `isir lift`. |

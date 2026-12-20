@@ -6,8 +6,8 @@ import re
 import json
 import tempfile
 import pytest
-from pathlib import Path
 import yaml
+from pathlib import Path
 from isir.dialects import trace, isir
 from isir.lifting import vcd_to_trace, trace_to_isir
 

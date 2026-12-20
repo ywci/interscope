@@ -13,7 +13,6 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
 from isir.dialects.isir import SpecModule
 from isir.lowering.isir_to_rtl_direct import _width_of, emit, _VERILOG_KEYWORDS
 from isir.verification.reference_semantics import reference_trace, initial_state

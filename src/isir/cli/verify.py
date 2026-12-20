@@ -140,8 +140,13 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true",
                         help="Parse and validate only (no execution)")
 
+    parser.add_argument("--refinement-contract", type=str, default=None,
+                        help="Optional refinement-contract (state-map) JSON/YAML file to validate")
     parser.add_argument("--candidate-rtl", type=str, default=None,
                         help="Path to a Candidate RTL (.v) for RTL Conformance checking (Mode B)")
+    parser.add_argument("--refinement-miter", action="store_true", default=False,
+                        help="With --candidate-rtl: build and prove a state-equality refinement "
+                             "miter (k-induction) instead of bounded trace conformance")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     return parser
 
@@ -163,6 +168,39 @@ def _extract_width(data_type: str) -> Optional[int]:
         except ValueError:
             pass
     return None
+
+
+def _mc_non_vacuity_errors(spec_module, prop: str, rtl_text: str) -> list:
+    """Post-lowering non-vacuity checks for a model-checking obligation.
+
+    - at least one rule body must survive the lowering (a design with rules
+      that becomes a no-op is a vacuous PASS);
+    - a property that references a memory state needs that memory to be
+      present in the lowered design (declared signal name).
+    """
+    errors = []
+    from isir.lowering.koika_to_rtl import get_last_lowered_rule_count
+
+    if getattr(spec_module, "rule_ops", None) and get_last_lowered_rule_count() == 0:
+        errors.append("no rule body survived lowering (vacuous design)")
+
+    prop_op = next((p for p in getattr(spec_module, "property_ops", []) or []
+                    if getattr(p, "prop_name", None) == prop), None)
+    if prop_op is not None:
+        text = str(getattr(prop_op, "expression", ""))
+        mem_names = {s.state_name for s in getattr(spec_module, "state_ops", []) or []
+                     if getattr(s, "kind", "") == "memory"}
+        used = set(re.findall(r"mem_(?:read|write)\s+(\w+)", text)) & mem_names
+        from isir.lowering.koika_to_rtl import _reg_ctor
+        for mem in sorted(used):
+            # Kōika lowers a memory to a register signal Reg_<Capitalized>.
+            cands = (mem, _reg_ctor(mem))
+            if not any(re.search(r"\b" + re.escape(c) + r"\b", rtl_text or "")
+                       for c in cands):
+                errors.append(
+                    f"property references memory '{mem}' but the lowered design "
+                    f"does not contain it")
+    return errors
 
 
 def _rtl_signal_map(spec_module) -> tuple:
@@ -420,6 +458,20 @@ def verify_spec(args: argparse.Namespace) -> int:
             logger.error(f"Rule splitting failed: {e}")
             return 1
 
+    # Write-conflict candidates (same section as compile): several rules
+    # writing the same state in one cycle resolve last-writer-wins.
+    from isir.utils.memory import memory_policy
+    if memory_policy(spec_module) == "assume_initialized":
+        logger.warning("memory_policy: assume_initialized — memory initial state is "
+                       "assumed (not proved); memory-dependent claims must say so.")
+
+    from isir.lowering.write_conflicts import write_conflicts, format_write_conflicts
+    _conflicts = write_conflicts(spec_module)
+    if _conflicts:
+        print("Write-conflict candidates:")
+        for _line in format_write_conflicts(_conflicts):
+            print(_line)
+
     design_name = spec_module.name
     if args.out_dir:
         base_out = Path(args.out_dir).resolve()
@@ -427,6 +479,55 @@ def verify_spec(args: argparse.Namespace) -> int:
         base_out = project_root / config.get("directories", {}).get("build", "build") / "verify"
     out_dir = base_out / design_name
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optional refinement-contract validation (capability: refinement_contract).
+    if getattr(args, "refinement_contract", None):
+        from isir.verification.refinement_contract import (
+            load_refinement_contract, validate_refinement_contract,
+        )
+        try:
+            contract = load_refinement_contract(args.refinement_contract)
+            errors = validate_refinement_contract(spec_module, contract)
+        except Exception as e:  # noqa: BLE001
+            logger.error("Refinement contract could not be loaded: %s", e)
+            return 1
+        print("capability: refinement_contract")
+        print(f"refinement contract: {contract.name or args.refinement_contract}")
+        print(f"status: {contract.status}")
+        for err in errors:
+            print(f"  error: {err}")
+        if errors:
+            return 1
+
+    # Refinement miter (capability: refinement_contract): a formal state-equality
+    # proof against the direct lowering, not a bounded trace sample.
+    if getattr(args, "candidate_rtl", None) and getattr(args, "refinement_miter", False):
+        from isir.verification.refinement_miter import prove_refinement
+        _csm = None
+        if getattr(args, "refinement_contract", None):
+            from isir.verification.refinement_contract import load_refinement_contract
+            try:
+                _csm = load_refinement_contract(args.refinement_contract).signal_map or None
+            except Exception:
+                _csm = None
+        try:
+            mres = prove_refinement(spec_module, args.candidate_rtl, out_dir,
+                                    engine="induction",
+                                    candidate_state_names=_csm)
+        except Exception as e:  # noqa: BLE001
+            logger.error("Refinement miter failed: %s", e)
+            return 1
+        if args.output_format == "json":
+            import json as _json
+            print(_json.dumps(mres.to_dict(), indent=2))
+        else:
+            print("capability: refinement_contract")
+            print(f"status: {mres.status}")
+            print(f"compared: {', '.join(mres.compared)}")
+            print(f"memory: {mres.memory_observation}")
+            if mres.message:
+                print(f"message: {mres.message}")
+        return 0 if mres.status == "proved" else 1
 
     # RTL Conformance (Mode B): check an externally provided Candidate RTL.
     if getattr(args, "candidate_rtl", None):
@@ -1017,6 +1118,31 @@ def verify_spec(args: argparse.Namespace) -> int:
                 p for p in assert_mod_full.properties
                 if getattr(p, 'label', None) == prop
             ]
+            if not assert_mod.always_checks and not assert_mod.properties:
+                # Non-vacuity guard: nothing was lowered for this property, so
+                # an "all properties hold" result would be vacuous.
+                logger.error(f"No lowered assertion for '{prop}' — refusing a vacuous PASS.")
+                results.append(ProofObligationResult(
+                    property=prop,
+                    status=Status.ERROR,
+                    backend="model_checking",
+                    error_message=f"no lowered assertion for property '{prop}' (vacuous)",
+                    details={"code": "no_lowered_assertion", "vacuous": True},
+))
+                continue
+            _vac = _mc_non_vacuity_errors(spec_module, prop, base_rtl_content)
+            if _vac:
+                logger.error(f"Non-vacuity guard failed for '{prop}': %s", "; ".join(_vac))
+                from isir.lowering.rtl_differential import _long_path_skips as _lps
+                results.append(ProofObligationResult(
+                    property=prop,
+                    status=Status.ERROR,
+                    backend="model_checking",
+                    error_message="; ".join(_vac),
+                    details={"code": "non_vacuity_guard", "errors": _vac,
+                             "rule_dropped": _lps(spec_module)},
+))
+                continue
             try:
                 rtl_str = _inject_inline_assertions_str(
                     base_rtl_content, assert_mod, signal_widths, signal_map, reset_inverted
@@ -1040,6 +1166,22 @@ def verify_spec(args: argparse.Namespace) -> int:
                 continue
 
             if mc_result.get("success"):
+                # Non-vacuity guard: if the long-path lowering dropped rules or
+                # ops, this PASS is for a REDUCED design — never report PASS.
+                from isir.lowering.rtl_differential import _long_path_skips
+                _dropped = _long_path_skips(spec_module)
+                if _dropped:
+                    _msg = ("reduced design: lowering dropped unsupported ops ("
+                            + ", ".join(_dropped) + ") — model-check PASS is vacuous")
+                    logger.error(f"  {prop}: {_msg}")
+                    results.append(ProofObligationResult(
+                        property=prop,
+                        status=Status.ERROR,
+                        backend="model_checking",
+                        error_message=_msg,
+                        details={"code": "reduced_lowering", "rule_dropped": _dropped},
+))
+                    continue
                 logger.info(f"  PASS: {prop} (model checking)")
                 _safe_register_mc_evidence(spec_module, prop, mc_result)
                 results.append(ProofObligationResult(

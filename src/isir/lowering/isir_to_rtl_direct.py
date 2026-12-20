@@ -20,10 +20,10 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
 from isir.dialects.isir import SpecModule
 from isir.utils.expr import ExprError, parse_sexpr
 from isir.utils.logger import get_logger
+from isir.utils.memory import memory_policy as _memory_policy_of
 
 logger = get_logger(__name__)
 
@@ -359,6 +359,9 @@ class RtlDirectEmitter:
         for r in self.spec.rule_ops:
             lines.append(f"  logic fire_{self._raw_sig(r.rule_name)};")
             lines.append(f"  logic grant_{self._raw_sig(r.rule_name)};")
+        if self.reset and any(st.kind == "memory" and self._reset_affects(st.state_name)
+                              for st in self.spec.state_ops):
+            lines.append("  integer mem_reset_idx;")
         return "\n".join(lines)
 
     def _combinational(self) -> str:
@@ -370,7 +373,8 @@ class RtlDirectEmitter:
         lines.append("  always_comb begin")
         for name in sorted(self.reg_names):
             lines.append(f"    next_{self._raw_sig(name)} = {self._sig(name)};")
-        for r in self.spec.rule_ops:
+        from isir.utils.rule_order import ordered_rules
+        for r in ordered_rules(self.spec):
             actions = self._reg_actions(r)
             if not actions:
                 continue
@@ -380,12 +384,22 @@ class RtlDirectEmitter:
             lines.append("    end")
         lines.append("  end")
         # Combinational outputs written by a rule: `output = (grant ? expr : 0)`.
-        for r in self.spec.rule_ops:
+        from isir.utils.rule_order import ordered_rules as _ordered_rules
+        for r in _ordered_rules(self.spec):
             for name, v in self._comb_actions(r):
                 lines.append(f"  assign {self._sig(name)} = (grant_{self._raw_sig(r.rule_name)} ? {v} : '0);")
         # Unconnected outputs (declared but not a state nor driven) — leave them
         # undriven; they are spec-visible dead outputs.
         return "\n".join(lines)
+
+    def _reset_affects(self, name: str) -> bool:
+        """Whether resets.affects covers this state name ("all" or a list)."""
+        if not self.reset:
+            return False
+        affects = self.reset.get("affects", "all")
+        if affects == "all":
+            return True
+        return isinstance(affects, list) and name in affects
 
     def _sequential(self) -> str:
         clk = self.clock["name"] if self.clock else "clk"
@@ -396,6 +410,18 @@ class RtlDirectEmitter:
             lines.append(f"    if ({'' if active_high else '!'}{rst}) begin")
             for name in sorted(self.reg_names):
                 lines.append(f"      {self._sig(name)} <= {self._initial_of(name)};")
+            for _st in self.spec.state_ops:
+                if _st.kind == "memory" and self._reset_affects(_st.state_name):
+                    # The reference interpreter's initial memory is all-zero
+                    # and Koika's initial_state is zero-filled; reset must
+                    # produce the same state (not leave the array at x).
+                    _, _w, _depth = _parse_type(_st.data_type)
+                    from isir.utils.memory import memory_initial_fill
+                    _fill = memory_initial_fill(_st)
+                    lines.append(
+                        f"      for (mem_reset_idx = 0; mem_reset_idx < {_depth}; "
+                        f"mem_reset_idx = mem_reset_idx + 1)"
+                        f" {self._sig(_st.state_name)}[mem_reset_idx] <= {_fill};")
             lines.append("    end else begin")
             for name in sorted(self.reg_names):
                 lines.append(f"      {self._sig(name)} <= next_{self._raw_sig(name)};")
@@ -409,12 +435,24 @@ class RtlDirectEmitter:
     def _mem_sequential(self) -> str:
         """Memory writes (mem_write) committed on the clock."""
         clk = self.clock["name"] if self.clock else "clk"
-        writes = [(r, w) for r in self.spec.rule_ops for w in self._mem_writes(r)]
+        from isir.utils.rule_order import ordered_rules
+        writes = [(r, w) for r in ordered_rules(self.spec) for w in self._mem_writes(r)]
         if not writes:
             return ""
         lines: List[str] = [f"  // Memory writes.", f"  always_ff @(posedge {clk}) begin"]
+        not_reset = None
+        if self.reset:
+            # A rule whose condition is true during reset must not mutate the
+            # memory: registers are held at their initial values by the reset
+            # branch, and the reference memory starts all-zero.
+            active_high = self.reset.get("polarity", "active_high") == "active_high"
+            rst = self.reset["name"]
+            not_reset = f"!{rst}" if active_high else rst
         for r, (mem, addr, data) in writes:
-            lines.append(f"    if (grant_{self._raw_sig(r.rule_name)}) {self._sig(mem)}[{addr}] <= {data};")
+            guard = f"grant_{self._raw_sig(r.rule_name)}"
+            if not_reset:
+                guard = f"{not_reset} && {guard}"
+            lines.append(f"    if ({guard}) {self._sig(mem)}[{addr}] <= {data};")
         lines.append("  end")
         return "\n".join(lines)
 
@@ -485,7 +523,7 @@ class RtlDirectEmitter:
             "items": items,
             "observables": [o.name for o in self.spec.outputs],
             "partial_spec_policy": "nondeterministic",
-            "memory_policy": "assume_initialized",
+            "memory_policy": _memory_policy_of(self.spec),
             "int_width": self.int_width,
         }
         return json.dumps(doc, indent=2)

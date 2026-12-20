@@ -18,7 +18,6 @@
 import argparse
 import sys
 from pathlib import Path
-
 from isir.parser.parser import parse_isir
 from isir.lowering.ast_to_isir import convert_ast_to_isir_module
 from isir.lowering.smt_refine import refine_trace

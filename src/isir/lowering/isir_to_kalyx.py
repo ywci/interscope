@@ -1,9 +1,11 @@
+# src/isir/lowering/isir_to_kalyx.py
+#
 # ISIR -> Kalyx design lowering: emits a Coq design file in kalyx's
 # `src/coq/designs/` shape (real Kōika frontend DSL inside `{{ ... }}`),
 # covering the subset kalyx's registered designs exercise.  Everything else
 # fails closed with a reason (the caller skips the kalyx path with a warning).
-from typing import Optional
 
+from typing import Optional
 from isir.utils.expr import parse_sexpr
 
 

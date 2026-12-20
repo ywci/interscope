@@ -140,8 +140,26 @@ run_clean() {
     find . "${keep[@]}" -type f -name 'test.ml' -delete || true
     find . "${keep[@]}" -type f -name 'test.mli' -delete || true
 
+    # Simulation / formal leftovers (mirrors .gitignore)
+    find . "${keep[@]}" -type f \
+        \( -name '*.vcd' -o -name '*.fst' -o -name '*.vvp' \
+           -o -name '*.sby' -o -name '*.sby.log' -o -name '*.sby.out' \
+           -o -name '*.smt2' -o -name '*.smtc' -o -name '*.yw' \
+           -o -name '*.pyo' \) -delete || true
+
+    # Python test/lint caches
+    find . "${keep[@]}" -type d \
+        \( -name '.mypy_cache' -o -name '.ruff_cache' -o -name '.tox' \) \
+        -exec rm -rf {} + 2>/dev/null || true
+    rm -f .coverage || true
+    rm -rf htmlcov/ || true
+
+    # Patch leftovers
+    find . "${keep[@]}" -type f \( -name '*.orig' -o -name '*.rej' \) -delete || true
+
     rm -rf build/ || true
     rm -rf .uv-cache/ || true
+    rm -rf out/ obj_dir/ || true
 
     log_success "Cleaned generated files."
 }

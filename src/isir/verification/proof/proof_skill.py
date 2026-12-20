@@ -480,6 +480,11 @@ class LLMProofSkill(ProofSkill):
         backend: str,
         initial_script: Optional[str] = None,
 ) -> ProofResult:
+        if initial_script is None and isinstance(obligation, dict):
+            # Allow ISIR proof_obligations.metadata.coq_proof_script to provide
+            # a hand-written Coq proof directly (useful for memory SWMR lemmas
+            # where the automatic skeleton/beam search does not close it).
+            initial_script = (obligation.get("metadata") or {}).get("coq_proof_script")
         if initial_script is not None:
             initial_script = self._prepare_initial_script(initial_script)
 

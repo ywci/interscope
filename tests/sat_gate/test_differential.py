@@ -2,7 +2,6 @@
 
 from isir.parser.parser import parse_isir
 from isir.lowering.ast_to_isir import convert_ast_to_isir_module
-
 from isir.verification.sat_gate.isir_bridge import (
     always_operand, initial_values, transitions_of, widths_of,
 )

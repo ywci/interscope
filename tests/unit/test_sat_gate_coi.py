@@ -1,3 +1,5 @@
+# tests/unit/test_sat_gate_coi.py
+
 from isir.verification.sat_gate.coi import (
     compute_support, read_names, slice_transitions,
 )

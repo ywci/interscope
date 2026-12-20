@@ -25,7 +25,6 @@ import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
 from isir.utils.logger import get_logger
 from isir.utils.config_loader import get_config
 

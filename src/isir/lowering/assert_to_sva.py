@@ -30,6 +30,32 @@ _DIRECT_MODE = False
 # ``Fib_curr``), so inline assertions reference the design's real signals.
 _SIGNAL_MAP: Dict[str, str] = {}
 
+from dataclasses import dataclass
+
+
+@dataclass
+class AssertionDiagnostic:
+    """An assertion that could not be lowered to SVA (skipped)."""
+    design: str
+    item: str
+    reason: str
+
+
+_ASSERTION_DIAGNOSTICS: List[AssertionDiagnostic] = []
+
+
+def get_assertion_diagnostics() -> List[AssertionDiagnostic]:
+    return list(_ASSERTION_DIAGNOSTICS)
+
+
+def clear_assertion_diagnostics() -> None:
+    _ASSERTION_DIAGNOSTICS.clear()
+
+
+def _diag_item(comment: str) -> str:
+    m = re.search(r"Property:\s*(\S+)", comment or "")
+    return m.group(1) if m else (comment or "").strip()
+
 
 def _sanitize_signal_name(name: str) -> str:
     """Replace any character that is not a valid Verilog identifier with `_`."""
@@ -438,6 +464,7 @@ def convert(assert_module: asserts.AssertModule,
 
     assertions = []
     temp = TempWireCollector()
+    _ASSERTION_DIAGNOSTICS.clear()
 
     def _try_append_assertion(comment: str, cond_expr: str, note: str = "",
                               kind: str = "assert") -> None:
@@ -445,6 +472,9 @@ def convert(assert_module: asserts.AssertModule,
             cond = _sva_expr(cond_expr, widths, temp)
         except ValueError as e:
             logger.warning("Skipping assertion: %s", e)
+            _ASSERTION_DIAGNOSTICS.append(AssertionDiagnostic(
+                design=getattr(assert_module, "name", ""),
+                item=_diag_item(comment), reason=str(e)))
             return
         assertions.append((kind, comment, cond, note))
 
@@ -594,6 +624,7 @@ def convert_inline(assert_module: asserts.AssertModule,
 
     temp = TempWireCollector()
     assertions = []
+    _ASSERTION_DIAGNOSTICS.clear()
 
     def _try_append(comment: str, cond_expr: str, note: str = "",
                     kind: str = "assert") -> None:
@@ -601,6 +632,9 @@ def convert_inline(assert_module: asserts.AssertModule,
             cond = _sva_expr(cond_expr, widths, temp)
         except ValueError as e:
             logger.warning("Skipping assertion: %s", e)
+            _ASSERTION_DIAGNOSTICS.append(AssertionDiagnostic(
+                design=getattr(assert_module, "name", ""),
+                item=_diag_item(comment), reason=str(e)))
             return
         line = f"{comment}{kind} ({cond});"
         if note:

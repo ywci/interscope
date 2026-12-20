@@ -57,6 +57,9 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
                         help="Output format: json for structured data, text for human-readable summary (default: text)")
     parser.add_argument("--refine", action="store_true",
                         help="Run the lowering-refinement check and gate on divergence")
+    parser.add_argument("--strict-write-conflicts", action="store_true",
+                        help="Treat write-conflict candidates (multiple rules writing the same "
+                             "state in one cycle) as an error")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     return parser
 
@@ -146,6 +149,18 @@ def compile_spec(args: argparse.Namespace) -> int:
         base_out = get_project_root() / config.get("directories", {}).get("build", "build")
     out_dir = base_out / design_name
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Write-conflict candidates: several rules writing the same state in one
+    # cycle are resolved last-writer-wins; surface the overlap early.
+    from isir.lowering.write_conflicts import write_conflicts, format_write_conflicts
+    _conflicts = write_conflicts(spec_module)
+    if _conflicts:
+        print("Write-conflict candidates:")
+        for _line in format_write_conflicts(_conflicts):
+            print(_line)
+        if getattr(args, "strict_write_conflicts", False):
+            logger.error("Write-conflict candidates found and --strict-write-conflicts is set.")
+            return 1
 
     report = CompilationReport(
         design_name=design_name,
@@ -443,18 +458,22 @@ def _run_differential(spec_module, out_dir, args) -> int:
 
     if args.output_format == "json":
         print(json.dumps({
+            "capability": "lowering_differential",
             "design": design,
             "status": result.status,
             "observable": result.observable,
             "short_value": result.short_value,
             "long_value": result.long_value,
             "message": result.message,
+            "memory_observation": getattr(result, "memory_observation", "none"),
         }, indent=2))
     else:
         print(f"{design}: {result.status}"
               + (f" ({result.observable}: short={result.short_value} long={result.long_value})"
                  if result.observable else "")
-              + (f" — {result.message}" if result.message else ""))
+              + (f" — {result.message}" if result.message else "")
+              + (f" [memory={getattr(result, 'memory_observation', 'none')}]"
+                 if getattr(result, "memory_observation", "none") != "none" else ""))
 
     # `agreed_long_short` and `long_path_unsupported` are both non-failing outcomes;
     # a genuine divergence or an error is a failure.

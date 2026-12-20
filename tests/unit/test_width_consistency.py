@@ -15,10 +15,8 @@
 import re
 import subprocess
 import tempfile
-from pathlib import Path
-
 import pytest
-
+from pathlib import Path
 from isir.utils.expr import parse_sexpr
 from isir.verification.sat_gate.smt_encode import (
     _declare, _term, _term_width,

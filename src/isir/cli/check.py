@@ -5,11 +5,9 @@
 
 import argparse
 import sys
-from pathlib import Path
-
 import jsonschema
 import yaml
-
+from pathlib import Path
 from isir.parser.parser import parse_isir
 from isir.verification.property_checker import check_all_properties
 from isir.utils.logger import setup_logging, get_logger

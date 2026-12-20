@@ -7,7 +7,6 @@
 
 import re
 from typing import Any, Dict, List, Optional
-
 from isir.utils.logger import get_logger
 from isir.verification.sat_gate.function_inliner import (
     functions_of, inline_functions, sexpr_to_string,

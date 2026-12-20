@@ -16,9 +16,17 @@ build/
 venv/
 env/
 .env
+*.env
 
 # uv package-manager cache (project-local fallback; index files are *.rkyv)
 .uv-cache/
+
+# Test / lint caches
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
 
 # IDE and editor files
 .vscode/
@@ -26,13 +34,14 @@ env/
 *.swp
 *.swo
 *~
+*.orig
+*.rej
 
 # OS generated files
 .DS_Store
 Thumbs.db
 
 # Build and output directories
-build/
 out/
 obj_dir/
 
@@ -52,6 +61,9 @@ temp/
 *.sby
 *.sby.log
 *.sby.out
+*.smt2
+*.smtc
+*.yw
 
 # Generated Verilog and Coq artifacts (example patterns)
 test.v
@@ -80,14 +92,9 @@ third_party/
 
 # Evidence database
 evidence.db
+*.db-wal
+*.db-shm
 
 # Configuration with secrets (if any)
 # conf/config.yaml  # uncomment if you want to ignore the whole config
 conf/config.yaml.local
-*.env
-
-# OSX
-.DS_Store
-
-# Windows
-Thumbs.db

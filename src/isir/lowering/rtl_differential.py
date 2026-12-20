@@ -9,13 +9,14 @@
 
 from __future__ import annotations
 
+import os
 import random
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-
 from isir.dialects.isir import SpecModule
 from isir.utils.logger import get_logger
 
@@ -32,6 +33,7 @@ class DiffResult:
     short_value: Optional[str] = None
     long_value: Optional[str] = None
     message: str = ""
+    memory_observation: str = "none"          # observed | unobserved | none
 
 
 def _capitalize(name: str) -> str:
@@ -39,7 +41,7 @@ def _capitalize(name: str) -> str:
 
 
 # Operators the LONG path (koika_to_rtl._has_unsupported_ops) silently drops.
-_LONG_PATH_UNSUPPORTED = ("mem_read", "mem_write", "slice", "mul", "div", "mod", "ashr")
+_LONG_PATH_UNSUPPORTED = ("mem_read", "mem_write", "slice", "mul", "div", "mod")
 _DIFF_PATH_EXTRA_OPS = ("mem_write", "slice", "mod")
 
 
@@ -53,7 +55,14 @@ def _long_path_skips(spec: SpecModule, diff_ops: bool = False) -> List[str]:
     def walk(e):
         if isinstance(e, list):
             if e and e[0] in _LONG_PATH_UNSUPPORTED:
-                if not (diff_ops and e[0] in _DIFF_PATH_EXTRA_OPS):
+                # With Option A memory lowering enabled, Koika handles mem_read
+                # through generated if-chains instead of dropping the rule.
+                option_a_read = (
+                    e[0] == "mem_read"
+                    and os.environ.get("ISIR_KOIKA_MEMORY") == "1"
+                )
+                if not ((diff_ops and e[0] in _DIFF_PATH_EXTRA_OPS)
+                        or option_a_read):
                     found.add(e[0])
             for a in e[1:]:
                 walk(a)
@@ -104,6 +113,29 @@ def _compare_states(spec: SpecModule) -> List[Tuple[str, str]]:
     return pairs
 
 
+def _memory_shapes(spec: SpecModule) -> List[Tuple[str, int, int]]:
+    """Return (memory name, element width, depth) for differential compare."""
+    from isir.lowering.koika_to_rtl import _memory_state_referenced
+
+    functions = getattr(spec, "functions", None) or []
+    out: List[Tuple[str, int, int]] = []
+    for s in spec.state_ops:
+        if s.kind != "memory":
+            continue
+        if not _memory_state_referenced(spec, s.state_name, functions):
+            continue
+        dt = s.data_type
+        if isinstance(dt, dict):
+            mm = re.match(r"(?:bits<)?(\d+)(?:>)?$", str(dt.get("elem", "")))
+            if dt.get("depth") and mm:
+                out.append((s.state_name, int(mm.group(1)), int(dt["depth"])))
+            continue
+        m = re.match(r"memory\(bits<(\d+)>,\s*(\d+)\)", str(dt))
+        if m:
+            out.append((s.state_name, int(m.group(1)), int(m.group(2))))
+    return out
+
+
 def _generate_testbench(spec: SpecModule, short_module: str, long_module: str,
                         cycles: int, seed: int, latency: int = 1) -> str:
     """Emit a lockstep testbench: identical stimulus, per-cycle state compare.
@@ -127,6 +159,10 @@ def _generate_testbench(spec: SpecModule, short_module: str, long_module: str,
     inputs = spec.inputs
     states = _compare_states(spec)
     state_widths = {s.state_name: _width_of(s.data_type) for s in spec.state_ops if s.kind != "memory"}
+    memories = (
+        _memory_shapes(spec)
+        if os.environ.get("ISIR_KOIKA_MEMORY") == "1" else []
+    )
 
     # Port connections without a trailing comma so input-less designs work.
     short_ports = "".join(f", .{_esc(i.name)}({_drv(i.name)})" for i in inputs)
@@ -164,10 +200,38 @@ def _generate_testbench(spec: SpecModule, short_module: str, long_module: str,
     lines.append(f"      @(posedge {clk});")
     lines.append(f"      @(negedge {clk});")  # let non-blocking updates settle
     for short, long in states:
-        lines.append(f"      if (short_path.{short} !== long_path.{long}) begin")
+        # Match verify_direct's convention: an unknown (x/z) short-path value
+        # (e.g. data_out latched from uninitialised Verilog memory) counts as
+        # 0, the reference interpreter's memory default.
+        lines.append(
+            f"      if (((^short_path.{short} === 1'bx) ? 0 : short_path.{short})"
+            f" !== long_path.{long}) begin")
         lines.append(f"        $display(\"DIVERGE|%0d|{short}|%0d|%0d\", cyc, short_path.{short}, long_path.{long});")
         lines.append("        $fatal(1, \"DIVERGENCE\");")
         lines.append("      end")
+    for mem, ew, depth in memories:
+        from isir.lowering.koika_to_rtl import _reg_ctor
+        long_mem = _reg_ctor(mem)
+        total = ew * depth
+        for mi in range(depth):
+            # packed layout: entry i occupies bits [i*ew, (i+1)*ew)
+            offset = mi * ew
+            esc_mem = f"{mem}[{mi}]"
+            short_idx = f"short_path.{mem}[{mi}]"
+            long_slice = f"long_path.{long_mem}[{offset} +: {ew}]"
+            lines.append(
+                f"      if (^{short_idx} !== 1'bx) begin"
+            )
+            lines.append(
+                f"        if ({short_idx} !== {long_slice}) begin"
+            )
+            lines.append(
+                f"          $display(\"DIVERGE|%0d|{esc_mem}|%0h|%0h\", cyc, "
+                f"{short_idx}, {long_slice});"
+            )
+            lines.append("          $fatal(1, \"DIVERGENCE\");")
+            lines.append("        end")
+            lines.append("      end")
     lines.append("    end")
     lines.append('    $display("AGREED");')
     lines.append("    $finish;")
@@ -187,7 +251,7 @@ def _run_sim(workdir: Path, tb_path: Path, verilog_files: List[Path]) -> Tuple[s
     return r2.stdout, r2.stderr
 
 
-def diff_design(spec: SpecModule, short_dir: Path, long_dir: Path,
+def _diff_design_impl(spec: SpecModule, short_dir: Path, long_dir: Path,
                 cycles: int = 20, seed: int = 0) -> DiffResult:
     """Generate both RTL models, run lockstep, and classify the first divergence."""
     from isir.lowering.isir_to_rtl_direct import emit as direct_emit
@@ -294,6 +358,24 @@ def _generate_kalyx_testbench(spec: SpecModule, short_module: str,
     lines.append("  end")
     lines.append("endmodule")
     return "\n".join(lines)
+
+
+def _memory_observation(spec: SpecModule) -> str:
+    """Did the differential compare memory state at all?"""
+    try:
+        has_mem = bool(_memory_shapes(spec))
+    except Exception:
+        has_mem = any(getattr(s, "kind", "") == "memory" for s in spec.state_ops)
+    if not has_mem:
+        return "none"
+    return "observed" if os.environ.get("ISIR_KOIKA_MEMORY") == "1" else "unobserved"
+
+
+def diff_design(spec: SpecModule, short_dir: Path, long_dir: Path,
+                cycles: int = 20, seed: int = 0) -> DiffResult:
+    res = _diff_design_impl(spec, short_dir, long_dir, cycles=cycles, seed=seed)
+    res.memory_observation = _memory_observation(spec)
+    return res
 
 
 def diff_design_three(spec: SpecModule, short_dir: Path, long_dir: Path,
