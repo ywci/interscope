@@ -79,6 +79,20 @@ def kalyx_supported(spec_module) -> Optional[str]:
     """None when the design fits kalyx's subset, else the rejection reason."""
     if getattr(spec_module, "inputs", None):
         return "kalyx k_design has no inputs (input-bearing designs unsupported)"
+    # Kalyx's Calyx emission has no initial-value term (k_init is only in the
+    # Coq semantics), so the compiled RTL starts at zero.  Fail closed on a
+    # declared non-zero initial value instead of emitting a divergent design.
+    for _st in getattr(spec_module, "state_ops", []) or []:
+        _v = getattr(_st, "initial", None)
+        if _v is None or isinstance(_v, str) and _v in ("", "0", "false"):
+            continue
+        try:
+            _iv = int(bool(_v)) if isinstance(_v, bool) else int(_v)
+        except (TypeError, ValueError):
+            _iv = 0
+        if _iv != 0:
+            return (f"kalyx k_design is zero-initialised only "
+                    f"(state '{getattr(_st, 'state_name', '?')}' initial={_v!r})")
     if len(getattr(spec_module, "rule_ops", []) or []) != 1:
         return "kalyx k_design has a single k_action body (exactly one rule per design)"
     regs = _reg_names(spec_module)

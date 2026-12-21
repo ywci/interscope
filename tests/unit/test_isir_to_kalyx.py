@@ -231,3 +231,36 @@ def test_differential_memory_observation_status(monkeypatch):
     plain.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
                                             data_type="bits<4>", initial=0))
     assert _memory_observation(plain) == "none"
+
+
+def test_kalyx_supported_rejects_nonzero_initial_values():
+    """Kalyx's Calyx emission has no init term: fail closed on initial != 0."""
+    from isir.lowering.isir_to_kalyx import kalyx_supported
+    mod = _counter()
+    assert kalyx_supported(mod) is None
+    mod.state_ops[0].initial = 5
+    assert kalyx_supported(mod) is not None
+
+
+def test_kalyx_compiles_new_operator_design(tmp_path):
+    """`ashr` is rendered as `>>>` and must actually compile through --file."""
+    from isir.cli.compile import _compile_kalyx
+    if _kalyx_binary() is None:
+        import pytest
+        pytest.skip("kalyx binary not built")
+    mod = isir.SpecModule(name="ashrtest")
+    mod.state_ops.append(isir.SpecStateOp(state_name="a", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="r", condition="true",
+        actions=["(write a (ashr (read a) 1))"]))
+    res = _compile_kalyx(mod, tmp_path, None)
+    assert res[0].success, res[0].error_message
+
+
+def test_kalyx_supported_rejects_memory_designs():
+    mod = _counter()
+    mod.state_ops.append(isir.SpecStateOp(state_name="mem", kind="memory",
+                                          data_type="memory(bits<8>, 4)"))
+    mod.rule_ops[0].actions = ["(mem_write mem 0 (read count))"]
+    assert kalyx_supported(mod) is not None
