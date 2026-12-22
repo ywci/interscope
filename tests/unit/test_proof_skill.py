@@ -300,6 +300,22 @@ class TestProofSkillModelCheck(unittest.TestCase):
             mock_mc.assert_called_once()
             self.assertIsNone(mock_mc.call_args.kwargs["assertions_path"])
 
+    def test_prove_model_check_houdini_registers_evidence(self):
+        obligation = {"engine": "model_checking", "property": "test_prop"}
+        context = {"spec_module": MagicMock(name="design")}
+        self.skill._run_houdini_model_check = MagicMock(return_value={
+            "success": True, "status": "proved", "error": None,
+            "counterexample_trace": None})
+        with patch("isir.verification.proof.proof_skill.resolve_mc_prover",
+                   return_value="houdini"),              patch("isir.evidence.annotator.create_evidence_ref") as mk_cer,              patch("isir.evidence.annotator.add_evidence_to_registry") as mk_add:
+            mk_cer.return_value = MagicMock()
+            result = self.skill._prove_model_check(obligation, context)
+            self.assertTrue(result.success)
+            self.assertTrue(mk_add.called)
+            self.assertEqual(mk_cer.call_args.kwargs["evidence_type"],
+                             "inductive_invariant")
+            self.assertEqual(mk_cer.call_args.kwargs["engine"], "houdini")
+
 
 class TestMCLemmaPreparation(unittest.TestCase):
     """The MC-lemma pre-pass must populate evidence even without sby RTL."""

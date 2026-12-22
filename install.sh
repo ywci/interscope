@@ -987,6 +987,64 @@ install_kalyx() {
     fi
 }
 
+install_ric3() {
+    if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+
+    local RIC3_BIN="$SCRIPT_DIR/third_party/bin/ric3"
+    if [[ -x "$RIC3_BIN" ]]; then
+        log_info "rIC3 already installed at third_party/bin/ric3."
+        safe_smoke_test "ric3 --help" "$RIC3_BIN" --help
+        return 0
+    fi
+    if command -v ric3 &>/dev/null; then
+        log_info "rIC3 already installed."
+        safe_smoke_test "ric3 --help" ric3 --help
+        return 0
+    fi
+    if ! command -v cargo &>/dev/null; then
+        log_warning "cargo not found; rIC3 (IC3/PDR backend) will be unavailable."
+        return 0
+    fi
+
+    # rIC3's native deps (cadical / kissat / bitwuzla) need cmake + meson.
+    # Install them into the venv if the system has no copy.
+    local VENV_PY="$SCRIPT_DIR/.venv/bin/python"
+    if [[ -x "$VENV_PY" ]]; then
+        if ! command -v cmake &>/dev/null || ! command -v meson &>/dev/null || ! command -v ninja &>/dev/null; then
+            "$VENV_PY" -m pip install -q cmake meson ninja || true
+        fi
+        export PATH="$SCRIPT_DIR/.venv/bin:$PATH"
+    fi
+
+    log_info "Installing rIC3 (default mc_prover) under third_party/ ..."
+    # Pinned versions (see IC3-BACKENDS.md): rIC3 1.5.2 requires nightly APIs
+    # (logicrs Try::Residual / Step); we build it with nightly-2025-12-01.
+    local RIC3_VERSION="1.5.2"
+    local RIC3_NIGHTLY="nightly-2025-12-01"
+    local RIC3_INSTALLED=false
+    if command -v rustup &>/dev/null; then
+        rustup toolchain install "$RIC3_NIGHTLY" --profile minimal >/dev/null 2>&1 || true
+        if cargo "+$RIC3_NIGHTLY" --version &>/dev/null; then
+            if cargo "+$RIC3_NIGHTLY" install "rIC3@$RIC3_VERSION" --root "$SCRIPT_DIR/third_party"; then
+                RIC3_INSTALLED=true
+            fi
+        fi
+    fi
+    if [[ "$RIC3_INSTALLED" != "true" ]] && RUSTC_BOOTSTRAP=1 cargo install "rIC3@$RIC3_VERSION" --root "$SCRIPT_DIR/third_party"; then
+        RIC3_INSTALLED=true
+    fi
+    if [[ "$RIC3_INSTALLED" == "true" ]]; then
+        log_success "rIC3 installed at third_party/bin/ric3."
+        if [[ -x "$RIC3_BIN" ]]; then
+            safe_smoke_test "ric3 --help" "$RIC3_BIN" --help
+        fi
+    else
+        log_warning "cargo install rIC3 failed; the rIC3 IC3 backend will be unavailable."
+    fi
+}
+
 install_symbiyosys() {
     if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
         return 0
@@ -1048,6 +1106,13 @@ install_symbiyosys() {
         if ! $need_sby && ! $need_z3; then
             log_success "Model‑checking tools installed via Homebrew."
         fi
+        # ABC pdr's .pla/fold semantics are version-sensitive (B7 clause
+        # mining).  Log the tested baseline and warn on drift.
+        if command -v yosys-abc &>/dev/null; then
+            local _abc_ver
+            _abc_ver="$(yosys-abc -c 'version' 2>/dev/null | grep -o 'ABC [0-9.]*' | head -1 || true)"
+            log_info "yosys-abc ($_abc_ver) — tested baseline: ABC 1.01."
+        fi
     else
         if $need_sby; then
             log_warning "Could not detect a package manager. SymbiYosys must be installed manually."
@@ -1086,13 +1151,13 @@ ${BOLD}Usage:${RESET}
 
 ${BOLD}Options:${RESET}
   -h, --help            Show this help message and exit.
-  --no-external         Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, Kalyx, iverilog, SymbiYosys).
+  --no-external         Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, Kalyx, iverilog, SymbiYosys, rIC3).
   --install-koika-switch  Automatically create the correct opam switch for Kōika (OCaml 4.14.2 + Coq 8.18).
 
 ${BOLD}Description:${RESET}
   Sets up a Python virtual environment using uv and installs all required
   Python packages.  It also attempts to install external verification tools
-  (rocq‑mcp, ACL2, acl2‑mcp, Kōika, and SymbiYosys with Z3) using the system
+  (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys with Z3, and rIC3) using the system
   package manager or opam.  If automatic installation fails, clear instructions are printed.
 EOF
 }
@@ -1132,6 +1197,7 @@ install_iverilog
 install_koika
 install_kalyx
 install_symbiyosys
+install_ric3
 
 if [[ "$INSTALL_EXTERNAL" == "true" ]]; then
     if [[ -n "${KOIKA_SWITCH_NAME:-}" ]] && opam switch list --short 2>/dev/null | grep -q "^${KOIKA_SWITCH_NAME}$"; then

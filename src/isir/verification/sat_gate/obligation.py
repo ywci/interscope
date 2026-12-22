@@ -79,7 +79,12 @@ SUPPORTED_OPS = frozenset({
     "and", "or", "xor", "not", "implies",
     "eq", "neq", "le", "ge", "lt", "gt",
     "slice", "concat",
-    "mul", "div", "mod", "rem",  # SMT-route only (bit-blast falls back)
+    # SMT-route only (compile_dyn falls back to the word-level encoder):
+    "mul", "div", "mod", "rem", "mul_full",
+    "shl", "shr", "ashr", "rshift", "lshift",
+    "clamp", "min", "max", "min3", "max3", "clamp8",
+    "mem_read", "mem_write",
+    "gte", "lte",  # SMT aliases of ge/le
 })
 
 

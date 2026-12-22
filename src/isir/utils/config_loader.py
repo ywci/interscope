@@ -73,6 +73,147 @@ def _validate_config(config: Dict[str, Any]) -> None:
 )
 
 
+_HOUDINI_DEFAULTS = {
+    "assembler": {
+        "enabled": False,
+        "target_entailment_required": True,
+        "positive_example_screen": True,
+        "max_candidates_per_epoch": 64,
+        "max_rounds": 16,
+        "solver_call_budget": 200,
+        "trigger_on": ["PARK", "FORWARD"],
+        "mode": "property_directed",
+        "experiment_ack": False,
+    },
+    "relative_induction": {
+        "enabled": False,
+        "memory_designs": False,
+        "max_slices": 32,
+        "max_slices_per_obligation": 32,
+        "local_check_budget": 64,
+        "fallback_to_monolithic": True,
+        "positive_example_screen_required": True,
+    },
+    "aig": {
+        "enabled": False,
+    },
+    "kill_switch": {"enabled": False, "reason": ""},
+}
+
+# AIG-based sat-gating (top-level sat_gating.aig_backend.enabled): route the
+# gate through an And-Inverter Graph + ABC instead of CNF/SMT.
+_AIG_BACKEND_DEFAULTS = {"enabled": False}
+
+# REPORT_CEX pruning master switch (sat_gating.cex_probe.enabled): base-entail
+# SAT + reachable CTI -> REPORT_CEX.  Default on.
+_CEX_PROBE_DEFAULTS = {"enabled": True}
+
+# CTI reachability probe (sat_gating.cti_probe.enabled): resolve IND_STEP SAT
+# into REPORT_CEX (reachable) vs FORWARD (spurious).  Sub-switch of cex_probe.
+_CTI_PROBE_DEFAULTS = {"enabled": True}
+
+_HOUDINI_DEPENDS_ON = {
+    "sat_gating.houdini.assembler.enabled": ["sat_gating_enabled"],
+    "sat_gating.houdini.relative_induction.enabled":
+        ["sat_gating.houdini.assembler.enabled"],
+    "sat_gating.houdini.aig.enabled": ["sat_gating.aig_backend.enabled"],
+}
+_HOUDINI_FLAG_OWNER = "sat-gating"
+
+
+def _build_houdini_flag_registry():
+    """C1 typed flag registry: metadata for every Houdini flag."""
+    reg = {}
+    for sec, vals in _HOUDINI_DEFAULTS.items():
+        for k, v in vals.items():
+            name = f"sat_gating.houdini.{sec}.{k}"
+            if isinstance(v, bool):
+                typ = "bool"
+            elif isinstance(v, int):
+                typ = "int"
+            elif isinstance(v, list):
+                typ = "list"
+            else:
+                typ = "enum" if k == "mode" else "string"
+            is_kill = sec == "kill_switch"
+            reg[name] = {
+                "type": typ,
+                "default": v,
+                "safety": "kill-switch" if is_kill else "experimental",
+                "owner": _HOUDINI_FLAG_OWNER,
+                "depends_on": list(_HOUDINI_DEPENDS_ON.get(name, [])),
+            }
+    return reg
+
+
+HOUDINI_FLAG_REGISTRY = _build_houdini_flag_registry()
+
+
+def _apply_houdini_defaults(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Default the opt-in Houdini surface (all paths default OFF)."""
+    sg = config.setdefault("sat_gating", {})
+    if not isinstance(sg, dict):
+        return config
+    ab = sg.setdefault("aig_backend", {})
+    for k, v in _AIG_BACKEND_DEFAULTS.items():
+        ab.setdefault(k, v)
+    cxp = sg.setdefault("cex_probe", {})
+    for k, v in _CEX_PROBE_DEFAULTS.items():
+        cxp.setdefault(k, v)
+    cp = sg.setdefault("cti_probe", {})
+    for k, v in _CTI_PROBE_DEFAULTS.items():
+        cp.setdefault(k, v)
+    hg = sg.setdefault("houdini", {})
+    for section, defaults in _HOUDINI_DEFAULTS.items():
+        sub = hg.setdefault(section, {})
+        for k, v in defaults.items():
+            sub.setdefault(k, v)
+    return config
+
+
+def _apply_houdini_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
+    """INTERSCOPE_HOUDINI_* overrides (same pattern as the PERF overrides)."""
+    hg = config.setdefault("sat_gating", {}).setdefault("houdini", {})
+    asm = hg.setdefault("assembler", {})
+    rel = hg.setdefault("relative_induction", {})
+    ks = hg.setdefault("kill_switch", {})
+    truthy = lambda v: str(v).lower() in ("true", "1", "yes", "on")
+
+    if "INTERSCOPE_HOUDINI_ASSEMBLER" in os.environ:
+        asm["enabled"] = truthy(os.environ["INTERSCOPE_HOUDINI_ASSEMBLER"])
+    if "INTERSCOPE_HOUDINI_RELATIVE_INDUCTION" in os.environ:
+        rel["enabled"] = truthy(os.environ["INTERSCOPE_HOUDINI_RELATIVE_INDUCTION"])
+    if "INTERSCOPE_HOUDINI_KILL" in os.environ:
+        ks["enabled"] = truthy(os.environ["INTERSCOPE_HOUDINI_KILL"])
+    if "INTERSCOPE_HOUDINI_MODE" in os.environ:
+        asm["mode"] = os.environ["INTERSCOPE_HOUDINI_MODE"].strip()
+    if "INTERSCOPE_HOUDINI_NO_TARGET_FILTER" in os.environ:
+        asm["target_entailment_required"] = \
+            not truthy(os.environ["INTERSCOPE_HOUDINI_NO_TARGET_FILTER"])
+    return config
+
+
+def apply_houdini_cli_overrides(config: Dict[str, Any], args) -> Dict[str, Any]:
+    """Apply the Houdini CLI flags (highest precedence: CLI > env > config)."""
+    hg = config.setdefault("sat_gating", {}).setdefault("houdini", {})
+    asm = hg.setdefault("assembler", {})
+    rel = hg.setdefault("relative_induction", {})
+    ks = hg.setdefault("kill_switch", {})
+    if getattr(args, "houdini_assembler", False):
+        asm["enabled"] = True
+    if getattr(args, "houdini_no_target_filter", False):
+        asm["target_entailment_required"] = False
+    if getattr(args, "relative_induction", False):
+        rel["enabled"] = True
+    if getattr(args, "relative_induction_memory", False):
+        rel["memory_designs"] = True
+    if getattr(args, "houdini_mode", None):
+        asm["mode"] = args.houdini_mode
+    if getattr(args, "houdini_kill_switch", False):
+        ks["enabled"] = True
+    return config
+
+
 def _apply_perf_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     """
     Apply PERF environment variable overrides to the configuration.
@@ -359,11 +500,12 @@ def load_config(
 
     config.setdefault("verification", {})
     verification_defaults = {
-        "default_backend": "koika",
+        "default_backend": "koika_acl2_mc",
         "bmc_max_depth": 100,
         "ic3_max_steps": 1000,
         "simulation_cycles": 1000,
         "formal_timeout": 300,
+        "mc_prover": "ric3",
         "split_monolithic_rules": False,
         "rule_split_attribute": "split"
     }
@@ -437,12 +579,17 @@ def load_config(
     for key, default in dir_defaults.items():
         config["directories"].setdefault(key, default)
 
+    _apply_houdini_defaults(config)
     config = _apply_perf_env_overrides(config)
     config = _apply_llm_env_overrides(config)
 
     if external_config_path is not None:
         external = load_external_config(external_config_path)
         config = deep_merge_configs(config, external)
+
+    # Houdini env overrides after the external merge: C2 precedence is
+    # CLI > env > config file (incl. external) > defaults.
+    config = _apply_houdini_env_overrides(config)
 
     _validate_config(config)
 
@@ -493,3 +640,34 @@ def reload_config() -> Dict[str, Any]:
         The newly loaded configuration dictionary.
     """
     return load_config(force_reload=True)
+
+
+def houdini_config_hash(config: Dict[str, Any]) -> str:
+    """Stable short hash of the resolved Houdini flag state (C6 telemetry)."""
+    import hashlib
+    import json
+    hg = (config.get("sat_gating") or {}).get("houdini") or {}
+    blob = json.dumps(hg, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def format_houdini_config(config: Dict[str, Any]) -> list:
+    """The resolved Houdini flag state, one ``key=value`` line (not raw YAML)."""
+    hg = (config.get("sat_gating") or {}).get("houdini") or {}
+    asm = hg.get("assembler") or {}
+    rel = hg.get("relative_induction") or {}
+    ks = hg.get("kill_switch") or {}
+    return [
+        f"houdini.assembler.enabled={asm.get('enabled', False)}",
+        f"houdini.assembler.mode={asm.get('mode', 'property_directed')}",
+        f"houdini.assembler.target_entailment_required={asm.get('target_entailment_required', True)}",
+        f"houdini.assembler.positive_example_screen={asm.get('positive_example_screen', True)}",
+        f"houdini.assembler.max_candidates_per_epoch={asm.get('max_candidates_per_epoch')}",
+        f"houdini.assembler.max_rounds={asm.get('max_rounds')}",
+        f"houdini.assembler.solver_call_budget={asm.get('solver_call_budget')}",
+        f"houdini.relative_induction.enabled={rel.get('enabled', False)}",
+        f"houdini.relative_induction.memory_designs={rel.get('memory_designs', False)}",
+        f"houdini.kill_switch.enabled={ks.get('enabled', False)}",
+    ]
+
+

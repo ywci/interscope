@@ -16,6 +16,7 @@ from isir.verification.sat_gate.policy import EvidenceAction
 
 class ObligationAction(Enum):
     SAT_GATED = "sat_gated"   # T3-certified PROVE_STEP/PROVE_BASE short-circuit
+    CEX_FOUND = "cex_found"   # a real counterexample: the property is false
     PARK = "park"             # heuristic evidence: deprioritize, never delete
     FORWARD = "forward"       # fall through to the ITP
 
@@ -57,7 +58,8 @@ class LiveGate:
         self.metrics = metrics or GateMetrics()
         self.whitelist = whitelist or Whitelist()
 
-    def gate_obligation(self, spec_module, property_name: str) -> ObligationDisposition:
+    def gate_obligation(self, spec_module, property_name: str,
+                        houdini_candidates=None) -> ObligationDisposition:
         """Return the disposition for ``property_name``.
 
         The kill switch or an escalated whitelist entry forces FORWARD; otherwise
@@ -71,7 +73,8 @@ class LiveGate:
                                          reason="whitelist-escalated")
 
         from isir.verification.sat_gate.gate_runner import run_gate
-        rows, _ = run_gate(spec_module, self.metrics)
+        rows, _ = run_gate(spec_module, self.metrics, config=self.config,
+                           houdini_candidates=houdini_candidates)
         for gr in rows:
             if gr.property == property_name:
                 return self._route(gr, property_name)
@@ -83,6 +86,9 @@ class LiveGate:
         if action in (EvidenceAction.PROVE_STEP, EvidenceAction.PROVE_BASE,
                       EvidenceAction.CLOSE_VACUOUS):
             return ObligationDisposition(ObligationAction.SAT_GATED, property_name,
+                                         gate_result=gate_result)
+        if action is EvidenceAction.REPORT_CEX:
+            return ObligationDisposition(ObligationAction.CEX_FOUND, property_name,
                                          gate_result=gate_result)
         if action is EvidenceAction.PARK:
             return ObligationDisposition(ObligationAction.PARK, property_name,

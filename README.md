@@ -11,7 +11,7 @@ The project provides:
 - **Dual proof backends** (Kōika/Coq + ACL2) with LLM‑assisted proof generation and iterative repair, plus a **co‑work backend** (`koika_acl2`) that proves hard sub‑goals concurrently in both assistants.
 - **Model checking** via full‑design SMT induction (the `sat` route, default) with SymbiYosys (`sby`) as the fallback on reduced designs.
 - **Trace lifting** from Verilator VCD simulations back to abstract ISIR traces.
-- **Two independent ISIR→RTL lowering paths** — a self-contained *direct* (short) path and the *Kōika* (long) path — plus a **differential harness** that replays both and reports agreement, and a **reference interpreter** that cross-checks the direct path semantically (76/76 example designs agree as of the upstream snapshot).
+- **Two independent ISIR→RTL lowering paths** — a self-contained *direct* (short) path and the *Kōika* (long) path — plus a **differential harness** that replays both and reports agreement, and a **reference interpreter** that cross-checks the direct path semantically.
 - **Evidence registry** for tracking proven theorems, counterexamples, and coverage.
 - A **user‑customisable proof library** (`src/lib/koika/assist.py`) that can be extended with new theorems.
 - **PERF (Proof tree Exploration with Reflective Feedback)** – an advanced test‑time proof search that uses tree exploration, Pareto pruning, and LLM reflection to tackle hard proof obligations, with explicit integration of model‑checking counterexamples. PERF is the utilization of ISIR for proof suspension and advanced proof search.
@@ -155,7 +155,7 @@ These global options apply to all commands (`compile`, `verify`, `sim`, etc.).
 | `./run.sh --check <trace.yaml>` | Check properties against an abstract trace (schema‑validated by default). |
 | `./run.sh --query ...` | Query the evidence registry (SQLite) – supports `export`, `stats`, and `filter` sub‑commands. |
 | `./run.sh --test unit\|integration\|all` | Run the unit / integration / full test suites. |
-| `./run.sh --verify-examples [--backend NAME] [--example NAME]` | Verify every `.isir` under `examples/` and print a pass/fail summary. Defaults to the `koika_acl2` backend (which also covers pure `koika`/`acl2` obligations); `--backend all` runs every obligation (theorem proving + model checking); `--example` restricts to one design. |
+| `./run.sh --verify-examples [--backend NAME] [--example NAME]` | Verify every `.isir` under `examples/` and print a pass/fail summary. Defaults to the `koika_acl2_mc` backend (which also covers pure `koika`/`acl2` obligations); `--backend all` runs every obligation (theorem proving + model checking); `--example` restricts to one design. |
 | `./run.sh --verify-semantics` | Type-check the ISIR Coq semantics (`src/semantics/isir.v` + `koika/*.v`). |
 | `./run.sh --verify-acl2` | Verify the ISIR to ACL2 path: books load, combinational proof gate, lowering, differential check, candidate RTL conformance, example `ld`. |
 | `./run.sh --refine-check <file> ...` | Lowering-refinement evidence per item. |
@@ -394,7 +394,27 @@ SAT-gating is an optional bounded-SAT pre-filter that runs before the expensive 
 - **harvests lemma hints** from unreachable counterexamples-to-induction (CTIs) via core-driven generalization, screens them with a cheap pre-check, and routes them to the provers with provenance and usage tracking;
 - **caches** certified results, SAT queries, and hints across epochs, and always reports the coverage/firing-rate metrics pair to catch silent no-ops.
 
-On the bundled example corpus (76 designs at measurement time) the gate short-circuits 95 inductive obligations, cuts verification wall time by about 50% (6669.7 s → 3307.0 s), and recovers 9 examples that previously timed out (see [`docs/ARCH.md`](docs/ARCH.md)). The live gate is opt-in and defaults to off; `tests/sat_gate/` exercises the machinery without an LLM:
+On the bundled example corpus the gate short-circuits the inductive obligations it resolves. The live gate is opt-in and defaults to off; `tests/sat_gate/` exercises the machinery without an LLM:
+
+**Configuration.** Enable per run with `--sat-gate` (verify) or globally in `conf/config.yaml`:
+
+```yaml
+sat_gating_enabled: true          # master switch (default false)
+sat_gating:
+  cex_probe: { enabled: true }    # prune a real counterexample (skip the prover)
+  cti_probe: { enabled: true }    # resolve a non-inductive step via the CTI reachability probe
+  houdini: { assembler: { enabled: false } }  # opt-in Houdini strengthening
+  aig_backend: { enabled: false }            # opt-in AIG solve backend
+```
+
+**Measurements.** The gate reports its metrics on every run whenever it is enabled — there is no separate toggle; the counters are always computed and printed in the `--verify` SAT-gate log line:
+
+- `coverage` — gate-able / eligible obligations;
+- `firing rate` — gate invocations / gate-able;
+- `handled` + `resolution rate` — obligations resolved (sat-gated + counterexample-pruned) / eligible;
+- `counterexample-pruned (base, cti)` — the base-entail vs reachable-CTI split.
+
+To stop reporting them, disable the gate (`sat_gating_enabled: false`).
 
 ```bash
 ./run.sh --test sat_gate
@@ -484,7 +504,7 @@ The differential classifies each design as:
 - `divergent_long_short` — a genuine semantic divergence.
 - `error` — a path failed to generate or compile.
 
-The direct path is additionally cross-checked against a Python **reference interpreter** (`src/isir/verification/reference_semantics.py` via `src/isir/lowering/verify_direct.py`) that evaluates the ISIR expression semantics directly. All 76 upstream example designs agree (`verify_direct`); the 2 newer regression designs (`fsm_done`, `ashr`) are pending re-verification. The Kōika differential reports `41 agreed / 35 unsupported / 0 divergent / 0 error`.
+The direct path is additionally cross-checked against a Python **reference interpreter** (`src/isir/verification/reference_semantics.py` via `src/isir/lowering/verify_direct.py`) that evaluates the ISIR expression semantics directly. All example designs agree (`verify_direct`).
 
 ---
 
@@ -493,7 +513,7 @@ The direct path is additionally cross-checked against a Python **reference inter
 ### Quick Verification of All Bundled Examples
 
 ```bash
-# Verify every examples/*/*.isir with the default (koika) backend
+# Verify every examples/*/*.isir with the default (koika_acl2_mc) backend
 ./run.sh --verify-examples
 
 # Same, but with the model-checking backend

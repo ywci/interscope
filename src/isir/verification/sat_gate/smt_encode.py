@@ -73,7 +73,8 @@ def _term_width(term, widths: Dict[str, int],
                        _term_width(term[3], widths, memories, functions=functions))
         if op == "mul_full":
             return _term_width(term[1], widths, memories, functions=functions) + _term_width(term[2], widths, memories, functions=functions)
-        if op in ("add", "sub", "and", "or", "xor", "mul", "div", "mod", "rem"):
+        if op in ("add", "sub", "and", "or", "xor", "mul", "div", "mod", "rem",
+                  "min", "max"):
             return max(_term_width(term[1], widths, memories, functions=functions),
                        _term_width(term[2], widths, memories, functions=functions))
         if op in ("not", "shl", "shr", "ashr", "rshift", "lshift"):
@@ -144,8 +145,11 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
             val = _coerce(val, _term_width(args[2], widths, memories, functions=functions), elem_w)
         return f"(store {env[mem]} {idx} {val})"
     if op == "slice":
-        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        aw = _term_width(args[0], widths, memories, functions=functions)
         hi, lo = int(args[1]), int(args[2])
+        if lo < 0 or hi < lo or hi >= aw:
+            raise ValueError(f"slice out of bounds: {lo}..{hi} of width {aw}")
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
         return f"((_ extract {hi} {lo}) {a})"
     if op == "concat":
         a = _term(args[0], widths, env, memories=memories, functions=functions)
@@ -197,6 +201,18 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         a = _term(args[0], widths, env, memories=memories, functions=functions)
         b = _term(args[1], widths, env, memories=memories, functions=functions)
         return f"(bvmul ((_ zero_extend {wb}) {a}) ((_ zero_extend {wa}) {b}))"
+    if op in ("min", "max"):
+        wa = _term_width(args[0], widths, memories, functions=functions)
+        wb = _term_width(args[1], widths, memories, functions=functions)
+        w = max(wa, wb)
+        a = _term(args[0], widths, env, memories=memories, functions=functions)
+        b = _term(args[1], widths, env, memories=memories, functions=functions)
+        if wa < w:
+            a = f"((_ zero_extend {w - wa}) {a})"
+        if wb < w:
+            b = f"((_ zero_extend {w - wb}) {b})"
+        f = "bvule" if op == "min" else "bvuge"
+        return f"(ite ({f} {a} {b}) {a} {b})"
     if op in ("mul", "div", "mod", "rem"):
         wa, wb = (_term_width(args[0], widths, memories, functions=functions),
                   _term_width(args[1], widths, memories, functions=functions))

@@ -33,13 +33,121 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
         help="Path to config.yaml (default: <project_root>/conf/config.yaml)"
 )
     parser.add_argument(
+        "--check-houdini", action="store_true", default=True,
+        help="Run the Houdini conflict checks (default: on)"
+)
+    parser.add_argument(
         "--debug", action="store_true",
         help="Enable debug logging"
 )
     return parser
 
 
-def validate_config(config_path: Path, verbose: bool = True) -> bool:
+_HOUDINI_ALLOWED_KEYS = {
+    "assembler": {
+        "enabled", "target_entailment_required", "positive_example_screen",
+        "max_candidates_per_epoch", "max_rounds", "solver_call_budget",
+        "trigger_on", "mode", "experiment_ack",
+    },
+    "relative_induction": {
+        "enabled", "memory_designs", "max_slices", "max_slices_per_obligation",
+        "local_check_budget", "fallback_to_monolithic",
+        "positive_example_screen_required",
+    },
+    "kill_switch": {"enabled", "reason"},
+    "aig": {"enabled"},
+}
+
+
+def _check_houdini_config(config: dict):
+    """C5: conflict checks for the opt-in Houdini surface.  Returns errors."""
+    errors = []
+    sg = config.get("sat_gating")
+    if not isinstance(sg, dict):
+        return errors
+    hg = sg.get("houdini")
+    if hg is None:
+        return errors
+    if not isinstance(hg, dict):
+        return ["sat_gating.houdini must be a mapping"]
+
+    unknown_sections = set(hg) - set(_HOUDINI_ALLOWED_KEYS)
+    if unknown_sections:
+        errors.append(f"unknown keys under sat_gating.houdini: {sorted(unknown_sections)}")
+    for _sec, _allowed in _HOUDINI_ALLOWED_KEYS.items():
+        _sub = hg.get(_sec)
+        if isinstance(_sub, dict):
+            _unk = set(_sub) - _allowed
+            if _unk:
+                errors.append(
+                    f"unknown keys under sat_gating.houdini.{_sec}: {sorted(_unk)}")
+
+    asm = hg.get("assembler") or {}
+    rel = hg.get("relative_induction") or {}
+    ks = hg.get("kill_switch") or {}
+
+    if asm.get("enabled") and not config.get("sat_gating_enabled", False):
+        errors.append("sat_gating.houdini.assembler.enabled is true while "
+                      "sat_gating_enabled (top-level master switch) is false")
+    if rel.get("enabled") and not asm.get("enabled"):
+        errors.append("sat_gating.houdini.relative_induction.enabled requires "
+                      "sat_gating.houdini.assembler.enabled")
+    aig = hg.get("aig") or {}
+    ab = sg.get("aig_backend") or {}
+    if aig.get("enabled") and not ab.get("enabled"):
+        errors.append("sat_gating.houdini.aig.enabled requires "
+                      "sat_gating.aig_backend.enabled")
+    if (asm.get("target_entailment_required") is False
+            and not asm.get("experiment_ack", False)):
+        errors.append("sat_gating.houdini.assembler.target_entailment_required=false "
+                      "requires experiment_ack: true")
+    if (asm.get("positive_example_screen") is False
+            and rel.get("memory_designs")):
+        errors.append("sat_gating.houdini.assembler.positive_example_screen=false "
+                      "together with relative_induction.memory_designs: true")
+    if ks.get("enabled") and not ks.get("reason"):
+        errors.append("sat_gating.houdini.kill_switch.enabled=true requires a reason")
+    if (asm.get("mode") == "property_directed"
+            and asm.get("target_entailment_required") is False):
+        errors.append("sat_gating.houdini.assembler.mode=property_directed "
+                      "requires target_entailment_required: true")
+    if asm.get("mode") not in (None, "classic_largest", "property_directed"):
+        errors.append(f"unknown sat_gating.houdini.assembler.mode "
+                      f"{asm.get('mode')!r}")
+    return errors
+
+
+def _check_verification_config(config: dict):
+    """Validate ``verification.mc_prover`` (and deprecated fallbacks)."""
+    errors = []
+    ver = config.get("verification")
+    if not isinstance(ver, dict):
+        return errors
+    mc_prover = ver.get("mc_prover")
+    if isinstance(mc_prover, str):
+        norm = mc_prover.strip().lower().replace("-", "_")
+        if norm not in ("bmc", "induction", "abc_pdr", "ric3", "houdini"):
+            errors.append(
+                f"verification.mc_prover must be one of bmc, induction, "
+                f"abc_pdr, ric3, houdini, got {mc_prover!r}")
+    # deprecated keys
+    ic3_backend = ver.get("ic3_backend")
+    if isinstance(ic3_backend, str):
+        norm = ic3_backend.strip().lower().replace("-", "_")
+        if norm not in ("abc_pdr", "ric3", "houdini"):
+            errors.append(
+                f"verification.ic3_backend (deprecated) must be 'abc_pdr', "
+                f"'ric3', or 'houdini', got {ic3_backend!r}")
+    mc_engine = ver.get("mc_engine")
+    if mc_engine is not None and mc_engine not in ("bmc", "induction"):
+        errors.append(
+            f"verification.mc_engine (deprecated) must be 'bmc' or "
+            f"'induction', got {mc_engine!r}")
+    return errors
+
+
+def validate_config(config_path: Path, verbose: bool = True,
+                    check_houdini: bool = True) -> bool:
     """
     Validate the configuration file for conflicts and correctness.
 
@@ -143,6 +251,10 @@ def validate_config(config_path: Path, verbose: bool = True) -> bool:
             warnings.append("'dimensions' list is empty. Using defaults: subgoal_reduction, trace_alignment, syntactic_purity")
         if not isinstance(dims, list):
             errors.append("'dimensions' must be a list of strings")
+
+    if check_houdini:
+        errors.extend(_check_houdini_config(config))
+    errors.extend(_check_verification_config(config))
 
     if verbose:
         print()

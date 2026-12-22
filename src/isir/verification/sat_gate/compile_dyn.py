@@ -16,6 +16,15 @@ def const_vector(value: int, width: int, blaster: BitBlaster) -> List[int]:
         for i in range(width)
     ]
 
+def _resize(bits: List[int], w: int, blaster: BitBlaster) -> List[int]:
+    """Zero-extend (or truncate) a LSB-first bit list to width ``w``."""
+    if len(bits) == w:
+        return bits
+    if len(bits) > w:
+        return bits[:w]
+    return bits + [blaster.const_false()] * (w - len(bits))
+
+
 
 def lower_term(term: Union[str, int, List], blaster: BitBlaster,
                widths: Dict[str, int], width: Optional[int] = None,
@@ -58,31 +67,56 @@ def lower_term(term: Union[str, int, List], blaster: BitBlaster,
         # (slice term hi lo) -> bits [lo..hi] (LSB-first).
         a = lower_term(args[0], blaster, widths, name_map=name_map)
         hi, lo = int(args[1]), int(args[2])
+        if lo < 0 or hi < lo or hi >= len(a):
+            raise ValueError(f"slice out of bounds: {lo}..{hi} of width {len(a)}")
         return a[lo:hi + 1]
     if op == "concat":
         # (concat high low) -> LSB-first: low ++ high.
         hi = lower_term(args[0], blaster, widths, name_map=name_map)
         lo = lower_term(args[1], blaster, widths, name_map=name_map)
         return lo + hi
+    if op in ("min", "max"):
+        a = lower_term(args[0], blaster, widths, name_map=name_map)
+        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        w = width or max(len(a), len(b))
+        a = _resize(a, w, blaster)
+        b = _resize(b, w, blaster)
+        le = blaster.blast_ule(a, b)
+        out = [blaster.cnf.new_var() for _ in range(w)]
+        # min = ite(a<=b, a, b);  max = ite(a<=b, b, a)
+        blaster.blast_ite(le, a if op == "min" else b,
+                          b if op == "min" else a, out)
+        return out
     if op in ("add", "sub"):
         a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, width=len(a), name_map=name_map)
-        out = [blaster.cnf.new_var() for _ in a]
+        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        w = width or max(len(a), len(b))
+        a = _resize(a, w, blaster)
+        b = _resize(b, w, blaster)
+        out = [blaster.cnf.new_var() for _ in range(w)]
         (blaster.blast_add if op == "add" else blaster.blast_sub)(a, b, out)
         return out
     if op == "ite":
         sel = lower_pred(args[0], blaster, widths, name_map=name_map)
         a = lower_term(args[1], blaster, widths, name_map=name_map)
-        b = lower_term(args[2], blaster, widths, width=len(a), name_map=name_map)
-        out = [blaster.cnf.new_var() for _ in a]
+        b = lower_term(args[2], blaster, widths, name_map=name_map)
+        w = width or max(len(a), len(b))
+        a = _resize(a, w, blaster)
+        b = _resize(b, w, blaster)
+        out = [blaster.cnf.new_var() for _ in range(w)]
         blaster.blast_ite(sel, a, b, out)
         return out
     if op in ("and", "or", "xor"):
         a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, width=len(a), name_map=name_map)
-        out = [blaster.cnf.new_var() for _ in a]
-        blaster.blast_bitwise(op, a, b, out)
-        return out
+        for nxt_arg in args[1:]:
+            b = lower_term(nxt_arg, blaster, widths, name_map=name_map)
+            w = width or max(len(a), len(b))
+            a = _resize(a, w, blaster)
+            b = _resize(b, w, blaster)
+            out = [blaster.cnf.new_var() for _ in range(w)]
+            blaster.blast_bitwise(op, a, b, out)
+            a = out
+        return a
     if op == "not":
         a = lower_term(args[0], blaster, widths, name_map=name_map)
         out = [blaster.cnf.new_var() for _ in a]
@@ -90,8 +124,13 @@ def lower_term(term: Union[str, int, List], blaster: BitBlaster,
         return out
     if op in ("eq", "neq", "le", "ge", "lt", "gt"):
         # comparisons used in term position (1-bit boolean result).
+        # Normalise operand widths (blast_eq/blast_ult silently truncate the
+        # wider operand otherwise -> unsound).
         a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, width=len(a), name_map=name_map)
+        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        w = max(len(a), len(b))
+        a = _resize(a, w, blaster)
+        b = _resize(b, w, blaster)
         if op == "eq":
             return [blaster.blast_eq(a, b)]
         if op == "neq":
@@ -107,6 +146,20 @@ def lower_term(term: Union[str, int, List], blaster: BitBlaster,
             return [blaster.blast_ult(a, b)]
         return [blaster.blast_ult(b, a)]
     raise ValueError(f"unsupported term op: {op}")
+
+
+def _fold_pred(args: List, blaster: BitBlaster, widths: Dict[str, int],
+                name_map, op: str) -> int:
+    """Left-fold an n-ary ``and``/``or`` predicate (single arg is identity)."""
+    assert args, "empty and/or"
+    acc = lower_pred(args[0], blaster, widths, name_map=name_map)
+    gate = blaster.gate_and if op == "and" else blaster.gate_or
+    for arg in args[1:]:
+        v = lower_pred(arg, blaster, widths, name_map=name_map)
+        out = blaster.cnf.new_var()
+        gate(out, acc, v)
+        acc = out
+    return acc
 
 
 def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
@@ -145,17 +198,9 @@ def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
             acc = out
         return acc
     if op == "and":
-        a = lower_pred(args[0], blaster, widths, name_map=name_map)
-        b = lower_pred(args[1], blaster, widths, name_map=name_map)
-        out = blaster.cnf.new_var()
-        blaster.gate_and(out, a, b)
-        return out
+        return _fold_pred(args, blaster, widths, name_map, "and")
     if op == "or":
-        a = lower_pred(args[0], blaster, widths, name_map=name_map)
-        b = lower_pred(args[1], blaster, widths, name_map=name_map)
-        out = blaster.cnf.new_var()
-        blaster.gate_or(out, a, b)
-        return out
+        return _fold_pred(args, blaster, widths, name_map, "or")
     if op == "not":
         a = lower_pred(args[0], blaster, widths, name_map=name_map)
         out = blaster.cnf.new_var()
@@ -172,7 +217,10 @@ def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
         return out
     if op in ("eq", "neq"):
         a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, width=len(a), name_map=name_map)
+        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        w = max(len(a), len(b))
+        a = _resize(a, w, blaster)
+        b = _resize(b, w, blaster)
         eq = blaster.blast_eq(a, b)
         if op == "eq":
             return eq
@@ -181,7 +229,10 @@ def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
         return out
     if op in ("le", "ge", "lt", "gt"):
         a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, width=len(a), name_map=name_map)
+        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        w = max(len(a), len(b))
+        a = _resize(a, w, blaster)
+        b = _resize(b, w, blaster)
         if op == "le":
             return blaster.blast_ule(a, b)
         if op == "ge":
@@ -202,9 +253,9 @@ def compile_base_entail(init_values: Dict[str, int], inv_pred: Union[str, List],
         w = widths[name]
         base = blaster.symbols.intern(name, w)
         for i in range(w):
-            blaster.cnf.add([base + i if (val >> i) & 1 else -(base + i)])
+            blaster.add_clause([base + i if (val >> i) & 1 else -(base + i)])
     inv = lower_pred(inv_pred, blaster, widths)
-    blaster.cnf.add([-inv])  # ¬Inv
+    blaster.add_clause([-inv])  # ¬Inv
     return blaster
 
 
@@ -224,7 +275,7 @@ def compile_transitions(transitions: Dict[str, Union[str, List]],
         pname = name + "'"
         primed = [blaster.symbols.intern(pname, w) + i for i in range(w)]
         eq = blaster.blast_eq(primed, nxt)
-        blaster.cnf.add([eq])  # primed == nxt
+        blaster.add_clause([eq])  # primed == nxt
         primed_map[name] = pname
     return blaster, primed_map
 
@@ -235,9 +286,9 @@ def ind_step_from_t(t_blaster: BitBlaster, inv_pred: Union[str, List],
     """Add ``Inv(s) ∧ ¬Inv(s')`` to a T-only blaster (a fresh COPY of a cached
     T fragment), completing the IND_STEP formula."""
     inv = lower_pred(inv_pred, t_blaster, widths)
-    t_blaster.cnf.add([inv])
+    t_blaster.add_clause([inv])
     inv_prime = lower_pred(inv_pred, t_blaster, widths, name_map=primed_map)
-    t_blaster.cnf.add([-inv_prime])
+    t_blaster.add_clause([-inv_prime])
     return t_blaster
 
 
@@ -267,7 +318,7 @@ def compile_bad_cube_step_with_selectors(
     """
     blaster = BitBlaster()
     for block in local_blocks:
-        blaster.cnf.add([lower_pred(block, blaster, widths)])
+        blaster.add_clause([lower_pred(block, blaster, widths)])
 
     # Antecedent ¬b(s) = ∨_l ¬l(s) is a SINGLE clause; the selector gates each
     # ¬l(s) via a_l → ¬l(s) = (¬a_l ∨ ¬l(s)).  Under {a_l} the clause is the
@@ -279,7 +330,7 @@ def compile_bad_cube_step_with_selectors(
         selectors[(name, value)] = sel
         lit_cur = lower_pred(["eq", ["read", name], value], blaster, widths)
         antecedent.extend([-sel, -lit_cur])   # ¬a_l ∨ ¬l(s)
-    blaster.cnf.add(antecedent)
+    blaster.add_clause(antecedent)
 
     primed_map: Dict[str, str] = {}
     for name, next_expr in transitions.items():
@@ -288,13 +339,13 @@ def compile_bad_cube_step_with_selectors(
         pname = name + "'"
         primed = [blaster.symbols.intern(pname, w) + i for i in range(w)]
         eq = blaster.blast_eq(primed, nxt)
-        blaster.cnf.add([eq])
+        blaster.add_clause([eq])
         primed_map[name] = pname
 
     for name, value in sorted(cube):
         sel = selectors[(name, value)]
         lit_next = lower_pred(["eq", ["read", name], value], blaster, widths,
                               name_map=primed_map)
-        blaster.cnf.add([-sel, lit_next])  # a_l -> l(s')
+        blaster.add_clause([-sel, lit_next])  # a_l -> l(s')
 
     return blaster, selectors

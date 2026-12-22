@@ -10,6 +10,25 @@ class GateConfig:
     sat_gating_enabled: bool = True
     lemma_hints_enabled: bool = False
     kill_switch: bool = False
+    houdini_assembler_enabled: bool = False     # opt-in (Houdini, default off)
+    houdini_mode: str = "property_directed"
+    houdini_max_rounds: int = 16
+    houdini_solver_call_budget: int = 200
+    houdini_target_entailment_required: bool = True
+    houdini_max_candidates: int = 64
+    houdini_positive_example_screen: bool = True
+    # AIG-based sat-gating: route BASE_ENTAIL/IND_STEP through an And-Inverter
+    # Graph + ABC (yosys-abc) instead of the CNF bit-blast / SMT.  Opt-in,
+    # default off.  ``houdini_aig_enabled`` selects AIG-based Houdini and
+    # requires ``aig_backend_enabled``.
+    aig_backend_enabled: bool = False
+    houdini_aig_enabled: bool = False
+    # Master switch for REPORT_CEX pruning (base-entail SAT + reachable CTI).
+    # Default on.  Disabling downgrades both to FORWARD.
+    cex_probe_enabled: bool = True
+    # CTI reachability probe: resolve an IND_STEP SAT into a real counterexample
+    # (REPORT_CEX) vs a spurious CTI (FORWARD).  Sub-switch of cex_probe.
+    cti_probe_enabled: bool = True
 
     def effective_enabled(self) -> bool:
         """The gate runs only when enabled and the kill switch is not tripped."""

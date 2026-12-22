@@ -116,6 +116,26 @@ run_sat_gate_tests() {
         -W ignore::pytest.PytestUnknownMarkWarning
 }
 
+run_houdini_tests() {
+    log_info "Running Houdini tests..."
+    PYTHONPATH=src .venv/bin/python -m pytest \
+        tests/sat_gate/test_houdini_assembler.py \
+        tests/sat_gate/test_houdini_config.py \
+        tests/sat_gate/test_houdini_hardening.py \
+        tests/sat_gate/test_houdini_metrics.py \
+        tests/sat_gate/test_houdini_candidate_producer.py -v \
+        -o "markers=${MARKER_DEF}" \
+        -W ignore::pytest.PytestUnknownMarkWarning
+}
+
+run_relative_induction_tests() {
+    log_info "Running relative-induction tests..."
+    PYTHONPATH=src .venv/bin/python -m pytest \
+        tests/sat_gate/test_relative_induction.py -v \
+        -o "markers=${MARKER_DEF}" \
+        -W ignore::pytest.PytestUnknownMarkWarning
+}
+
 run_clean() {
     log_info "Cleaning generated files..."
 
@@ -177,8 +197,9 @@ run_clean_all() {
 
     local targets=(".venv" ".uv-cache" "build")
     if [[ $include_tools -eq 1 ]]; then
-        # Every installed toolchain under third_party (deep clean only — the
-        # routine `--clean` never touches third_party).
+        # Every installed toolchain + repo-local build artifact under
+        # third_party (deep clean only — the routine `--clean` never touches
+        # third_party).
         targets+=(
             "third_party/rocq-mcp"
             "third_party/acl2-mcp"
@@ -187,6 +208,15 @@ run_clean_all() {
             "third_party/acl2"
             "third_party/acl2-books"
             "third_party/bin"
+            "third_party/.cargo-home"
+            "third_party/.cargo-target"
+            "third_party/.crates.toml"
+            "third_party/.crates2.json"
+            "third_party/.rustup"
+            "third_party/rustup-init.sh"
+            "third_party/mpfr"
+            "third_party/mpfr-4.2.1"
+            "third_party/mpfr.tar.xz"
         )
     fi
 
@@ -239,14 +269,14 @@ run_clean_all() {
 }
 
 run_verify_examples() {
-    local backend="koika_acl2"
+    local backend="koika_acl2_mc"
     local example_filter=""
     local pass_args=()
     local quiet=1
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --backend|-b)
-                backend="${2:-koika_acl2}"
+                backend="${2:-koika_acl2_mc}"
                 shift 2
                 ;;
             --example|-e)
@@ -408,8 +438,8 @@ ${BOLD}Global options:${RESET}
   --debug                      Enable debug logging
 
 ${BOLD}Commands:${RESET}
-  --test unit|integration|sat_gate|all   Run tests
-  --verify-examples [flags]     Verify all examples/ (backend: koika by default; also acl2, model_checking, koika_acl2)
+  --test unit|integration|sat_gate|houdini|relative-induction|all   Run tests
+  --verify-examples [flags]     Verify all examples/ (backend: koika_acl2_mc by default; also koika, acl2, model_checking, koika_acl2, koika_mc, acl2_mc)
   --verify-semantics            Type-check the ISIR Coq semantics
   --verify-acl2                Verify ISIR -> ACL2 (books, lowering, differential, examples)
   --refine-check <file> ...     Lowering-refinement evidence
@@ -420,6 +450,8 @@ ${BOLD}Commands:${RESET}
                                            diff (short-vs-long differential)
                                  e.g. --compile f.isir --backend diff --cycles 8
   --verify <file> ...           Verify proof obligations
+  --verify <file> ... --houdini-assembler [--relative-induction] [--relative-induction-memory]
+                                Opt-in Houdini paths (also --houdini-mode, --houdini-kill-switch)
   --sim <file> ...              Simulate a design (compile + Verilator)
   --lift <vcd> ...              Lift VCD trace to abstract trace
   --check <trace> ...           Check properties against trace
@@ -492,9 +524,11 @@ case "${1:-}" in
             unit)        run_unit_tests ;;
             integration) run_integration_tests ;;
             sat_gate)    run_sat_gate_tests ;;
+            houdini)     run_houdini_tests ;;
+            relative-induction) run_relative_induction_tests ;;
             all)         run_all_tests ;;
             *)
-                log_error "Unknown test type '$2'. Use 'unit', 'integration', 'sat_gate', or 'all'."
+                log_error "Unknown test type '$2'. Use 'unit', 'integration', 'sat_gate', 'houdini', 'relative-induction', or 'all'."
                 ;;
         esac
         ;;

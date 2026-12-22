@@ -270,7 +270,7 @@ class TestLoadConfig:
         assert acl2["prove"]["skill"] == "acl2_builtin"
         assert acl2["prove"]["hint_classes"] == ["rewrite", "linear", "induct"]
 
-        assert cfg["verification"]["default_backend"] == "koika"
+        assert cfg["verification"]["default_backend"] == "koika_acl2_mc"
         assert cfg["verification"]["bmc_max_depth"] == 100
         assert cfg["verification"]["ic3_max_steps"] == 1000
         assert cfg["verification"]["simulation_cycles"] == 1000
@@ -382,7 +382,7 @@ class TestGetAndReloadConfig:
 )
         load_config(config_path=cfg_file, force_reload=True)
         assert get_config("verification.bmc_max_depth") == 7
-        assert get_config("verification.default_backend") == "koika"
+        assert get_config("verification.default_backend") == "koika_acl2_mc"
 
     def test_get_config_missing_returns_default(self, tmp_path):
         cfg_file = _write_yaml(tmp_path / "config.yaml", {})

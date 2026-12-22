@@ -7,8 +7,12 @@ import pytest
 from pathlib import Path
 
 
-pytestmark = pytest.mark.skipif(shutil.which("sby") is None,
-                                reason="sby not available")
+from isir.verification.model_checker import _ric3_binary as _find_ric3
+
+pytestmark = [
+    pytest.mark.skipif(shutil.which("sby") is None, reason="sby not available"),
+    pytest.mark.skipif(_find_ric3() is None, reason="ric3 not available"),
+]
 
 
 def _counter_spec():

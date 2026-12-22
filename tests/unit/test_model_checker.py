@@ -182,3 +182,14 @@ class TestRunModelCheck:
         call_args = mock_run.call_args[0][0]
         assert "--smtc" in call_args
         assert "z3" in call_args
+
+
+def test_abc_pdr_engine_script(tmp_path):
+    from isir.verification.model_checker import _write_sby_file
+    sby = tmp_path / "test.sby"
+    _write_sby_file(sby, Path("/rtl/test.v"), Path("/rtl/test_assert.sv"),
+                    "top", "abc_pdr", 20, timeout=60)
+    content = sby.read_text()
+    assert "mode prove" in content
+    assert "[engines]\nabc pdr\n" in content
+    assert "smtbmc" not in content

@@ -9,7 +9,9 @@ from isir.backends.llm_client import get_llm_client_from_config
 from isir.verification.proof.proof import ProofSkill, ProofResult
 from isir.verification.proof.koika.prover import KoikaProver
 from isir.verification.proof.acl2.prover import ACL2Prover
-from isir.verification.model_checker import run_model_check, ModelCheckError
+from isir.verification.model_checker import (
+    run_model_check, run_ic3_model_check, ModelCheckError, resolve_mc_prover,
+)
 from isir.utils.logger import get_logger
 from isir.utils.config_loader import get_config
 from isir.verification.perf.perf_config import PERFConfig, validate_perf_against_config
@@ -43,14 +45,26 @@ class ModelCheckProver:
         harness_path: Optional[Path] = None
 ) -> Dict[str, Any]:
         try:
-            result = run_model_check(
-                rtl_path=rtl_path,
-                assertions_path=assertions_path,
-                top_module=top_module,
-                engine=engine,
-                depth=depth,
-                timeout=timeout,
-                harness_path=harness_path
+            # ``engine`` is now the mc prover (bmc | induction | abc_pdr | ric3);
+            # abc_pdr/ric3 go through the AIGER IC3 flow, the rest through sby.
+            if engine in ("abc_pdr", "ric3") and harness_path is None:
+                result = run_ic3_model_check(
+                    rtl_path=rtl_path,
+                    top_module=top_module,
+                    backend=engine,
+                    depth=depth,
+                    timeout=timeout,
+                    assertions_path=assertions_path,
+                )
+            else:
+                result = run_model_check(
+                    rtl_path=rtl_path,
+                    assertions_path=assertions_path,
+                    top_module=top_module,
+                    engine=engine,
+                    depth=depth,
+                    timeout=timeout,
+                    harness_path=harness_path
 )
             return result
         except ModelCheckError as e:
@@ -118,6 +132,10 @@ class LLMProofSkill(ProofSkill):
 
         # In‑memory cache of successful proofs (fast path).
         self._successful_proofs: Dict[str, str] = {}
+
+        # Per-design memo for B7 IC3 clause mining (one yosys+abc subprocess per
+        # design, not per obligation).
+        self._ic3_mined_cache: Dict[str, bool] = {}
 
         # Persistent proof pattern cache.
         try:
@@ -326,9 +344,61 @@ class LLMProofSkill(ProofSkill):
         """Lazily initialize the persistent SAT-gate live hook."""
         if self._sat_gate_live_gate is None:
             from isir.verification.sat_gate.live_gate import LiveGate, Whitelist
+            from isir.verification.sat_gate.gate_config import GateConfig
             self._sat_gate_whitelist = Whitelist()
-            self._sat_gate_live_gate = LiveGate(whitelist=self._sat_gate_whitelist)
+            gc = GateConfig()
+            try:
+                hg = ((self.config.get("sat_gating") or {})
+                      .get("houdini") or {})
+                asm = hg.get("assembler") or {}
+                gc.sat_gating_enabled = bool(
+                    self.config.get("sat_gating_enabled", False))
+                gc.houdini_assembler_enabled = bool(asm.get("enabled", False))
+                gc.houdini_mode = asm.get("mode", "property_directed")
+                gc.houdini_max_rounds = int(asm.get("max_rounds", 16))
+                gc.houdini_solver_call_budget = int(
+                    asm.get("solver_call_budget", 200))
+                gc.houdini_target_entailment_required = bool(
+                    asm.get("target_entailment_required", True))
+                gc.houdini_max_candidates = int(
+                    asm.get("max_candidates_per_epoch", 64))
+                gc.houdini_positive_example_screen = bool(
+                    asm.get("positive_example_screen", True))
+                gc.kill_switch = bool((hg.get("kill_switch") or {})
+                                      .get("enabled", False))
+                gc.aig_backend_enabled = bool(
+                    (self.config.get("sat_gating") or {}).get(
+                        "aig_backend", {}).get("enabled", False))
+                gc.houdini_aig_enabled = bool((hg.get("aig") or {})
+                                              .get("enabled", False))
+                gc.cti_probe_enabled = bool(
+                    (self.config.get("sat_gating") or {}).get(
+                        "cti_probe", {}).get("enabled", True))
+                gc.cex_probe_enabled = bool(
+                    (self.config.get("sat_gating") or {}).get(
+                        "cex_probe", {}).get("enabled", True))
+            except Exception:  # noqa: BLE001
+                pass
+            self._sat_gate_live_gate = LiveGate(config=gc,
+                                                whitelist=self._sat_gate_whitelist)
         return self._sat_gate_live_gate
+
+    def _houdini_candidates(self):
+        """Candidate predicates from the HintRouter pool (offered/accepted)."""
+        try:
+            hg = ((self.config.get("sat_gating") or {}).get("houdini") or {})
+            asm = hg.get("assembler") or {}
+            if not asm.get("enabled", False):
+                return None
+            from isir.verification.sat_gate.houdini_assembler import (
+                snapshot_from_router,
+            )
+            snap = snapshot_from_router(
+                self._get_hint_router(),
+                max_candidates=int(asm.get("max_candidates_per_epoch", 64)))
+            return snap.predicates or None
+        except Exception:  # noqa: BLE001
+            return None
 
     def _get_hint_router(self):
         """Lazily initialize the persistent hint router."""
@@ -336,6 +406,77 @@ class LLMProofSkill(ProofSkill):
             from isir.verification.sat_gate.hint_routing import HintRouter
             self._hint_router = HintRouter()
         return self._hint_router
+
+    def _houdini_assembler_enabled(self) -> bool:
+        hg = (self.config.get("sat_gating") or {}).get("houdini") or {}
+        asm = hg.get("assembler") or {}
+        return (bool(asm.get("enabled", False))
+                and not bool((hg.get("kill_switch") or {}).get("enabled", False)))
+
+    def _offer_houdini_candidate(self, spec_module, prop_name):
+        """CTI-derived Houdini candidate producer (opt-in).
+
+        On a gate FORWARD (non-inductive) result, harvest the s' cube from the
+        IND_STEP model and offer ``¬cube`` as a soft hint to the HintRouter;
+        the next snapshot can then feed it to Houdini as a candidate.
+        """
+        try:
+            from isir.verification.sat_gate.isir_bridge import (
+                always_operand, transitions_of, widths_of)
+            from isir.verification.sat_gate.lemma_hint import (
+                harvest_s_prime_hint, HintProvenance)
+            inv = always_operand(spec_module, prop_name)
+            if inv is None:
+                return None
+            hint = harvest_s_prime_hint(inv, transitions_of(spec_module),
+                                        widths_of(spec_module), prop_name,
+                                        f"{prop_name}-sprime")
+            if hint is None:
+                return None
+            return self._get_hint_router().harvest_and_offer(
+                [hint.candidate_predicate], prop_name,
+                HintProvenance.CTI_PROBE_UNSAT, 0)
+        except Exception:  # noqa: BLE001
+            logger.debug("Houdini candidate harvest failed", exc_info=True)
+            return None
+
+    def _offer_ic3_candidates(self, rtl_path, top_module, spec_module):
+        """Mine ISIR-state inductive invariants (clean ISIR->AIGER + ABC pdr)
+        and offer them as soft Houdini candidates (provenance IC3_MINED).
+
+        Mines from the spec's transition relation (no RTL / async2sync), so the
+        clauses are over ISIR state and directly usable as Houdini lemmas.
+        Opt-in via the assembler; memoized per design.
+        """
+        if not self._houdini_assembler_enabled():
+            return None
+        key = spec_module.name
+        if key in self._ic3_mined_cache:
+            return None   # already mined for this design (per-design memo)
+        try:
+            from isir.verification.sat_gate.aig_backend import (
+                mine_isir_invariants,
+            )
+            from isir.verification.sat_gate.isir_bridge import (
+                transitions_of, widths_of, always_operand,
+            )
+            from isir.verification.sat_gate.lemma_hint import HintProvenance
+            t = transitions_of(spec_module)
+            w = widths_of(spec_module)
+            cands = []
+            for p in (getattr(spec_module, "property_ops", []) or []):
+                inv = always_operand(spec_module, p.prop_name)
+                if not inv:
+                    continue
+                cands.extend(mine_isir_invariants(t, w, inv))
+            self._ic3_mined_cache[key] = True
+            if not cands:
+                return None
+            return self._get_hint_router().harvest_and_offer(
+                cands, spec_module.name, HintProvenance.IC3_MINED, 0)
+        except Exception:  # noqa: BLE001
+            logger.debug("IC3 clause mining failed", exc_info=True)
+            return None
 
     def _try_sat_gate(self, spec_module, prop_name: str):
         """SAT-gate pre-filter hook: return the disposition, or None if disabled.
@@ -349,7 +490,14 @@ class LLMProofSkill(ProofSkill):
         if not spec_module or not prop_name:
             return None
         try:
-            return self._sat_gate_live().gate_obligation(spec_module, prop_name)
+            disposition = self._sat_gate_live().gate_obligation(
+                spec_module, prop_name,
+                houdini_candidates=self._houdini_candidates())
+            if (getattr(getattr(disposition, "action", None), "value", None)
+                    == "forward"
+                    and self._houdini_assembler_enabled()):
+                self._offer_houdini_candidate(spec_module, prop_name)
+            return disposition
         except Exception as e:  # noqa: BLE001
             logger.warning("SAT-gate hook failed; falling through: %s", e)
             return None
@@ -422,6 +570,14 @@ class LLMProofSkill(ProofSkill):
                 success=True,
                 backend="sat_gate",
                 metadata={"sat_gated": True, "property": prop_name},
+            )
+        if disposition is not None and disposition.action.value == "cex_found":
+            logger.info("Counterexample found for '%s': skipping the beam search", prop_name)
+            return ProofResult(
+                success=False,
+                backend="sat_gate",
+                error_message=f"counterexample found: {disposition.reason}",
+                metadata={"cex_found": True, "property": prop_name},
             )
 
         # Build the initial script from the proof library only — no cache /
@@ -657,43 +813,80 @@ class LLMProofSkill(ProofSkill):
             metadata=meta
 )
 
+    def _run_houdini_model_check(self, obligation: Dict[str, Any],
+                                 context: Dict[str, Any]) -> Dict[str, Any]:
+        """Run the ISIR-level Houdini/SAT-gate and return a result dict parallel
+        to ``run_ic3_model_check`` (``success``/``status``/``error``/
+        ``counterexample_trace``).  No RTL is needed."""
+        spec_module = context.get("spec_module")
+        prop_name = (obligation.get("property")
+                     if isinstance(obligation, dict)
+                     else getattr(obligation, "property", ""))
+        if not spec_module or not prop_name:
+            return {"success": False, "status": "error",
+                    "error": "Houdini requires spec_module + property",
+                    "counterexample_trace": None}
+        try:
+            from isir.verification.sat_gate.live_gate import ObligationAction
+            live = self._sat_gate_live()
+            live.config.sat_gating_enabled = True   # explicit "houdini" mc engine
+            disposition = live.gate_obligation(
+                spec_module, prop_name,
+                houdini_candidates=self._houdini_candidates())
+            if disposition.action is ObligationAction.SAT_GATED:
+                return {"success": True, "status": "proved", "output": "",
+                        "error": None, "counterexample_trace": None,
+                        "details": {"houdini": True, "reason": disposition.reason}}
+            return {"success": False, "status": "inconclusive",
+                    "error": f"Houdini did not prove: {disposition.reason}",
+                    "counterexample_trace": None}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Houdini mc prover failed: %s", e)
+            return {"success": False, "status": "error", "error": str(e),
+                    "counterexample_trace": None}
+
     def _prove_model_check(self, obligation: Dict[str, Any], context: Dict[str, Any]) -> ProofResult:
-        rtl_path = context.get("rtl_file_path")
-        assertions_path = context.get("assertions_file_path")
-        if not rtl_path:
-            return ProofResult(
-                success=False,
-                error_message="Missing 'rtl_file_path' in context"
-)
-        top_module = context.get("top_module") or (
-            context.get("spec_module").name if context.get("spec_module") else "top"
-)
-        metadata = obligation.get("metadata", {}) if isinstance(obligation, dict) else {}
-        engine = (
-            metadata.get("mc_engine")
-            or self.config.get("verification", {}).get("mc_engine", "bmc")
-)
-        depth = metadata.get("depth")
-        timeout = metadata.get("timeout")
+        mc_prover = resolve_mc_prover(self.config)
+        prop_name = (obligation.get("property") if isinstance(obligation, dict)
+                     else getattr(obligation, "property", "?"))
+        design_name = (context.get("spec_module").name
+                       if context.get("spec_module") else None)
 
-        if self._mc_prover is None:
-            self._mc_prover = ModelCheckProver(config=self.config)
+        if mc_prover == "houdini":
+            # ISIR-level (no RTL): SAT-gate + Houdini strengthening.
+            result = self._run_houdini_model_check(obligation, context)
+        else:
+            rtl_path = context.get("rtl_file_path")
+            assertions_path = context.get("assertions_file_path")
+            if not rtl_path:
+                return ProofResult(
+                    success=False, error_message="Missing 'rtl_file_path' in context")
+            top_module = context.get("top_module") or (design_name or "top")
+            metadata = (obligation.get("metadata", {})
+                        if isinstance(obligation, dict) else {})
+            engine = metadata.get("mc_prover") or mc_prover
+            depth = metadata.get("depth")
+            timeout = metadata.get("timeout")
+            if self._mc_prover is None:
+                self._mc_prover = ModelCheckProver(config=self.config)
+            # B7: mine IC3/PDR clauses from this obligation's RTL and offer them
+            # as Houdini candidates (for subsequent gate invocations).
+            _spec = context.get("spec_module")
+            if _spec is not None:
+                self._offer_ic3_candidates(rtl_path, top_module, _spec)
+            result = self._mc_prover.prove(
+                rtl_path=Path(rtl_path),
+                assertions_path=Path(assertions_path) if assertions_path else None,
+                top_module=top_module,
+                engine=engine,
+                depth=depth,
+                timeout=timeout,
+                harness_path=(Path(context["harness_file_path"])
+                              if context.get("harness_file_path") else None),
+            )
 
-        result = self._mc_prover.prove(
-            rtl_path=Path(rtl_path),
-            assertions_path=Path(assertions_path) if assertions_path else None,
-            top_module=top_module,
-            engine=engine,
-            depth=depth,
-            timeout=timeout,
-            harness_path=Path(context["harness_file_path"]) if context.get("harness_file_path") else None
-)
-
-        prop_name = obligation.get("property") if isinstance(obligation, dict) else getattr(obligation, "property", "?")
-        design_name = (
-            context.get("spec_module").name
-            if context.get("spec_module") else None
-)
+        engine_label = ("houdini" if mc_prover == "houdini"
+                        else ("BMC" if mc_prover == "bmc" else "IC3"))
         try:
             from isir.evidence.annotator import create_evidence_ref, add_evidence_to_registry
             if result.get("success"):
@@ -701,12 +894,13 @@ class LLMProofSkill(ProofSkill):
                     evidence_type="inductive_invariant",
                     ref_type="local_id",
                     ref_value=f"local:{prop_name}",
-                    engine="BMC" if engine == "bmc" else "IC3",
+                    engine=engine_label,
                     status="proved",
                     property_name=prop_name,
-)
-                add_evidence_to_registry(evidence, property_name=prop_name, design_name=design_name)
-                logger.info("Registered model‑checking evidence for '%s'.", prop_name)
+                )
+                add_evidence_to_registry(evidence, property_name=prop_name,
+                                         design_name=design_name)
+                logger.info("Registered model-checking evidence for '%s'.", prop_name)
             else:
                 cex_trace = result.get("counterexample_trace")
                 ref_val = str(cex_trace) if cex_trace else f"local:{prop_name}"
@@ -714,26 +908,27 @@ class LLMProofSkill(ProofSkill):
                     evidence_type="counterexample_trace",
                     ref_type="uri" if cex_trace else "local_id",
                     ref_value=ref_val,
-                    engine="BMC" if engine == "bmc" else "IC3",
+                    engine=engine_label,
                     status="counterexample",
                     property_name=prop_name,
-)
-                add_evidence_to_registry(evidence, property_name=prop_name, design_name=design_name)
+                )
+                add_evidence_to_registry(evidence, property_name=prop_name,
+                                         design_name=design_name)
                 logger.info("Registered counterexample evidence for '%s'.", prop_name)
         except Exception as e:
-            logger.warning("Failed to register model‑checking evidence: %s", e)
+            logger.warning("Failed to register model-checking evidence: %s", e)
 
         if result.get("success"):
             return ProofResult(
                 success=True,
                 proof_script="Model checking succeeded",
-                metadata={"backend": "model_checking", "engine": engine}
-)
+                metadata={"backend": "model_checking", "engine": mc_prover},
+            )
         return ProofResult(
             success=False,
             error_message=result.get("error") or "Model checking failed",
-            metadata={"backend": "model_checking", "engine": engine}
-)
+            metadata={"backend": "model_checking", "engine": mc_prover},
+        )
 
     def _is_bound_property(self, spec_module, prop_name: str) -> bool:
         """True if the property operand is a conjunction/disjunction of
@@ -799,6 +994,14 @@ class LLMProofSkill(ProofSkill):
                 success=True,
                 backend="sat_gate",
                 metadata={"sat_gated": True, "property": prop_name},
+            )
+        if disposition is not None and disposition.action.value == "cex_found":
+            logger.info("Counterexample found for '%s': skipping PERF", prop_name)
+            return ProofResult(
+                success=False,
+                backend="sat_gate",
+                error_message=f"counterexample found: {disposition.reason}",
+                metadata={"cex_found": True, "property": prop_name},
             )
 
         # Fast skeleton proof attempt (optional, before PERF)

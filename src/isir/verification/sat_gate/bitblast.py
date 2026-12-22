@@ -5,6 +5,7 @@
 
 from typing import List, Sequence
 from isir.verification.sat_gate.symbols import SymbolTable
+from isir.verification.sat_gate.direct_aig import AigRecorder
 
 
 class CNF:
@@ -32,6 +33,7 @@ class BitBlaster:
     def __init__(self) -> None:
         self.cnf = CNF()
         self.symbols = SymbolTable(cnf=self.cnf)
+        self.aig = AigRecorder()
 
     def copy(self) -> "BitBlaster":
         """Deep copy whose symbol table still resolves interned names to their
@@ -43,7 +45,18 @@ class BitBlaster:
         new.symbols = SymbolTable(cnf=new.cnf)
         new.symbols._base = dict(self.symbols._base)
         new.symbols._var_to_sym = dict(self.symbols._var_to_sym)
+        new.aig = self.aig.copy()
         return new
+
+    def add_clause(self, clause: Sequence[int]) -> None:
+        """Add a direct constraint clause (init/not-inv/primed-eq): recorded in
+        both the CNF and the direct AIG."""
+        self.cnf.add(list(clause))
+        self.aig.clause(list(clause))
+
+    def to_aiger(self) -> bytes:
+        """Emit the recorded gate DAG + constraints as a binary AIGER."""
+        return self.aig.emit(self.symbols)
 
     def serialize(self) -> dict:
         return {
@@ -51,6 +64,12 @@ class BitBlaster:
             "next_var": self.cnf.next_var,
             "base": dict(self.symbols._base),
             "var_to_sym": dict(self.symbols._var_to_sym),
+            "aig": {
+                "and_nodes": list(self.aig.and_nodes),
+                "lit_of": dict(self.aig.lit_of),
+                "constraints": [list(c) for c in self.aig.constraints],
+                "extra": self.aig._extra,
+            },
         }
 
     @classmethod
@@ -60,6 +79,12 @@ class BitBlaster:
         new.cnf.next_var = data["next_var"]
         new.symbols._base = dict(data["base"])
         new.symbols._var_to_sym = dict(data["var_to_sym"])
+        aig = data.get("aig")
+        if aig is not None:
+            new.aig.and_nodes = list(aig["and_nodes"])
+            new.aig.lit_of = dict(aig["lit_of"])
+            new.aig.constraints = [list(c) for c in aig["constraints"]]
+            new.aig._extra = aig["extra"]
         return new
 
     def gate_and(self, out: int, a: int, b: int) -> None:
@@ -67,22 +92,26 @@ class BitBlaster:
         self.cnf.add([-out, a])
         self.cnf.add([-out, b])
         self.cnf.add([out, -a, -b])
+        self.aig.and_(out, a, b)
 
     def gate_or(self, out: int, a: int, b: int) -> None:
         self.cnf.add([-out, a, b])
         self.cnf.add([out, -a])
         self.cnf.add([out, -b])
+        self.aig.or_(out, a, b)
 
     def gate_not(self, out: int, a: int) -> None:
         # c ↔ ¬a : (c∨a)(¬c∨¬a)
         self.cnf.add([out, a])
         self.cnf.add([-out, -a])
+        self.aig.not_(out, a)
 
     def gate_xor(self, out: int, a: int, b: int) -> None:
         self.cnf.add([-out, -a, -b])
         self.cnf.add([-out, a, b])
         self.cnf.add([out, a, -b])
         self.cnf.add([out, -a, b])
+        self.aig.xor_(out, a, b)
 
     def blast_bitwise(self, op: str, a: Sequence[int], b: Sequence[int],
                       out: Sequence[int]) -> None:
@@ -105,6 +134,7 @@ class BitBlaster:
 
     def blast_eq(self, a: Sequence[int], b: Sequence[int]) -> int:
         """Return a 1-bit var meaning ``a == b`` (bitwise equality)."""
+        assert len(a) == len(b), "blast_eq width mismatch"
         out = self.cnf.new_var()
         xors = [self.cnf.new_var() for _ in a]
         for t, x, y in zip(xors, a, b):
@@ -136,11 +166,13 @@ class BitBlaster:
         """A fresh var fixed to false (unit clause)."""
         v = self.cnf.new_var()
         self.cnf.add([-v])
+        self.aig.const(v, 0)
         return v
 
     def const_true(self) -> int:
         v = self.cnf.new_var()
         self.cnf.add([v])
+        self.aig.const(v, 1)
         return v
 
     def blast_add(self, a: Sequence[int], b: Sequence[int],
@@ -183,6 +215,7 @@ class BitBlaster:
 
     def blast_ult(self, a: Sequence[int], b: Sequence[int]) -> int:
         """Return a 1-bit var meaning ``a < b`` (unsigned): borrow-out of a-b."""
+        assert len(a) == len(b), "blast_ult width mismatch"
         n = len(a)
         borrow = self.const_false()
         for i in range(n):

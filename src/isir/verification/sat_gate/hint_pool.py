@@ -53,5 +53,10 @@ class HintPool:
     def offered(self) -> List[str]:
         return [k for k, e in self._pool.items() if e["state"] == "offered"]
 
+    def active_hints(self):
+        """Hints in ``offered`` or ``accepted`` state: the Houdini snapshot input."""
+        return [(k, e["hint"]) for k, e in self._pool.items()
+                if e["state"] in ("offered", "accepted")]
+
     def invalidate_epoch(self) -> None:
         self._pool.clear()

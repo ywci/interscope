@@ -34,41 +34,34 @@ class CoWorkResult:
         }
 
 
-def merge_cowork(koika: ProofResult, acl2: ProofResult) -> CoWorkResult:
-    """Merge two ProofResults.
-
-    - either PASS  -> that backend wins; the other's auxiliary lemmas are shared
-                      in so the winner's proof can use them on retry;
-    - both FAIL   -> merge both `metadata`/`error_message` for reflection.
-    """
-    shared = list(koika.auxiliary_lemmas or []) + list(acl2.auxiliary_lemmas or [])
-    if koika.success:
-        return CoWorkResult(
-            success=True, winner="koika",
-            proof_script=koika.proof_script or "",
-            auxiliary_lemmas=shared,
-            metadata={"koika": koika.metadata, "acl2": acl2.metadata},
+def merge_cowork_multi(results: Dict[str, ProofResult]) -> CoWorkResult:
+    """Merge N prover results: the first success wins; its aux lemmas (and the
+    other provers') are shared in for retry.  All-fail merges metadata/errors."""
+    shared: List[str] = []
+    for r in results.values():
+        shared += list(r.auxiliary_lemmas or [])
+    for name, r in results.items():
+        if r.success:
+            return CoWorkResult(
+                success=True, winner=name,
+                proof_script=r.proof_script or "",
+                auxiliary_lemmas=shared,
+                metadata={n: rr.metadata for n, rr in results.items()},
 )
-    if acl2.success:
-        return CoWorkResult(
-            success=True, winner="acl2",
-            proof_script=acl2.proof_script or "",
-            auxiliary_lemmas=shared,
-            metadata={"koika": koika.metadata, "acl2": acl2.metadata},
-)
+    md: Dict[str, Any] = {n: rr.metadata for n, rr in results.items()}
+    md.update({f"{n}_error": rr.error_message for n, rr in results.items()})
     return CoWorkResult(
         success=False, winner=None,
-        metadata={
-            "koika": koika.metadata,
-            "acl2": acl2.metadata,
-            "koika_error": koika.error_message,
-            "acl2_error": acl2.error_message,
-        },
-        error_message=(
-            f"koika: {koika.error_message or 'unknown'}; "
-            f"acl2: {acl2.error_message or 'unknown'}"
-),
+        metadata=md,
+        error_message="; ".join(
+            f"{n}: {rr.error_message or 'unknown'}"
+            for n, rr in results.items()),
 )
+
+
+def merge_cowork(koika: ProofResult, acl2: ProofResult) -> CoWorkResult:
+    """2-way merge (backward-compatible wrapper over ``merge_cowork_multi``)."""
+    return merge_cowork_multi({"koika": koika, "acl2": acl2})
 
 
 def build_reflection_prompt(cw: "CoWorkResult") -> str:
@@ -128,22 +121,17 @@ def cowork_retry(cw: "CoWorkResult", llm,
     return None
 
 
-def run_cowork(koika_fn: Callable[[], ProofResult],
-               acl2_fn: Callable[[], ProofResult],
-               timeout: Optional[float] = None) -> CoWorkResult:
-    """Run both provers concurrently; return on the FIRST success.
+def run_cowork_multi(prover_fns: Dict[str, Callable[[], ProofResult]],
+                      timeout: Optional[float] = None) -> CoWorkResult:
+    """Run N provers concurrently; return on the FIRST success.
 
-    The original implementation blocked on *both* futures, so a slow (or
-    hanging) loser stalled the whole obligation even after the winner had
-    already proved it.  This version returns as soon as one side succeeds; the
-    loser's still-running future is cancelled on shutdown and is not awaited
-    (the two backends write to separate Coq/ACL2 files, so there is no shared
-    read-modify-write to protect).
+    A slow (or hanging) loser does not stall the obligation: this returns as
+    soon as one side succeeds; still-running losers are cancelled on shutdown
+    and not awaited (each backend writes to its own files, so there is no
+    shared read-modify-write to protect).
     """
-    pool = ThreadPoolExecutor(max_workers=2)
-    fut_koika = pool.submit(koika_fn)
-    fut_acl2 = pool.submit(acl2_fn)
-    futures = {fut_koika: "koika", fut_acl2: "acl2"}
+    pool = ThreadPoolExecutor(max_workers=len(prover_fns))
+    futures = {pool.submit(fn): name for name, fn in prover_fns.items()}
     results: Dict[str, ProofResult] = {}
     try:
         for fut in as_completed(futures, timeout=timeout):
@@ -155,7 +143,7 @@ def run_cowork(koika_fn: Callable[[], ProofResult],
             if results[name].success:
                 break  # first-wins
     except TimeoutError:
-        pass  # neither finished in time; treat as both-failed below
+        pass  # no one finished in time; treat as all-failed below
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -166,4 +154,11 @@ def run_cowork(koika_fn: Callable[[], ProofResult],
                 error_message="co-work abandoned (other side won / timeout)",
                 backend=name,
 )
-    return merge_cowork(results["koika"], results["acl2"])
+    return merge_cowork_multi(results)
+
+
+def run_cowork(koika_fn: Callable[[], ProofResult],
+               acl2_fn: Callable[[], ProofResult],
+               timeout: Optional[float] = None) -> CoWorkResult:
+    """2-way co-work (backward-compatible wrapper over ``run_cowork_multi``)."""
+    return run_cowork_multi({"koika": koika_fn, "acl2": acl2_fn}, timeout=timeout)

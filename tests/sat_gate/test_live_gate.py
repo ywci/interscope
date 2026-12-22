@@ -42,3 +42,26 @@ def test_whitelist_escalation_skips_gate():
     d = gate.gate_obligation(_spec(), "counter_bound")
     assert d.action is ObligationAction.FORWARD
     assert d.reason == "whitelist-escalated"
+
+
+def test_gate_obligation_accepts_houdini_candidates():
+    gate = LiveGate(config=GateConfig(houdini_assembler_enabled=True))
+    d = gate.gate_obligation(_spec(), "counter_bound",
+                             houdini_candidates=["(le (read count) 15)"])
+    assert d.action is ObligationAction.SAT_GATED
+
+
+def test_base_sat_disposes_to_report_cex():
+    from isir.verification.sat_gate.gate_runner import _disposition
+    from isir.verification.sat_gate.policy import EvidenceAction
+    assert _disposition("sat", "unsat") is EvidenceAction.REPORT_CEX
+
+
+def test_report_cex_routes_to_cex_found():
+    from isir.verification.sat_gate.gate_runner import GateResult
+    from isir.verification.sat_gate.policy import EvidenceAction
+    gate = LiveGate()
+    gr = GateResult(property="p", base_status="sat", step_status="unsat",
+                    evidence_action=EvidenceAction.REPORT_CEX)
+    d = gate._route(gr, "p")
+    assert d.action is ObligationAction.CEX_FOUND

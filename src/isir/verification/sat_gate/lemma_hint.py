@@ -7,7 +7,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 class HintProvenance(Enum):
@@ -193,15 +193,26 @@ def t0_prescreen(init_values, transitions, widths, candidate_pred) -> str:
 
 
 def harvest_s_prime_hint(inv_pred, transitions, widths, source_obligation_id,
-                         hint_id: str) -> Optional["LemmaHint"]:
-    """The post-state (s′) cube from the IND_STEP model."""
+                         hint_id: str,
+                         functions: Optional[Dict[str, "tuple[list, int]"]] = None
+                         ) -> Optional["LemmaHint"]:
+    """The post-state (s′) cube from the IND_STEP model.
+
+    Fails gracefully (returns None) when the model is unavailable — e.g. a
+    memory-bearing design, an uninterpreted function without a ``functions``
+    table, or an unparseable SMT model — rather than raising.
+    """
     from isir.verification.sat_gate.smt_encode import solve_smt_ind_step_model
 
-    status, _, s_prime = solve_smt_ind_step_model(inv_pred, transitions, widths)
-    if status != "sat" or not s_prime:
+    try:
+        status, _, s_prime = solve_smt_ind_step_model(
+            inv_pred, transitions, widths, functions=functions)
+        if status != "sat" or not s_prime:
+            return None
+        cube = frozenset((n, v) for n, v in s_prime.items())
+        generalized = generalize_cube(transitions, widths, cube)
+    except Exception:
         return None
-    cube = frozenset((n, v) for n, v in s_prime.items())
-    generalized = generalize_cube(transitions, widths, cube)
     return LemmaHint(
         hint_id=hint_id,
         source_obligation_id=source_obligation_id,

@@ -25,7 +25,9 @@ from isir.lowering.isir_to_assert import convert as isir_to_assert_convert
 from isir.lowering.assert_to_sva import convert as assert_to_sva_convert
 from isir.lowering.assert_to_sva import convert_inline as assert_to_sva_convert_inline
 from isir.lowering.koika_to_rtl import convert as koika_to_rtl_convert
-from isir.verification.model_checker import run_model_check, ModelCheckError
+from isir.verification.model_checker import (
+    run_model_check, run_ic3_model_check, ModelCheckError,
+)
 from isir.utils.logger import setup_logging, get_logger
 from isir.utils.config_loader import load_config, get_project_root, _validate_config
 from isir.verification.proof.proof_skill import LLMProofSkill, ProofResult
@@ -41,29 +43,73 @@ from isir.utils.result_types import (
 logger = get_logger(__name__)
 
 
+# A backend is a SET of provers {koika, acl2, mc}.  Combination names are
+# order-insensitive (permutation-invariant): koika_acl2_mc == koika_mc_acl2 ==
+# acl2_koika_mc == acl2_mc_koika == mc_koika_acl2 == mc_acl2_koika, and
+# likewise koika_acl2 == acl2_koika, acl2_mc == mc_acl2, koika_mc == mc_koika.
+_SINGLE_BACKENDS = {
+    "koika": "koika",
+    "acl2": "acl2",
+    "model_checking": "model_checking",
+    "modelchecking": "model_checking",
+    "mc": "model_checking",
+}
+_PROVER_ORDER = ("koika", "acl2", "mc")
+_PROVER_TO_SINGLE = {"koika": "koika", "acl2": "acl2", "mc": "model_checking"}
+
+
 def _canonical_backend(backend: Optional[str]) -> Optional[str]:
-    """Convert a backend string to the canonical form: ``koika``, ``acl2``, or
-    ``model_checking``.  Handles legacy typos and the macron spelling.
+    """Convert a backend string to a canonical form.
+
+    Single: ``koika``, ``acl2``, ``model_checking``.
+    Co-work: the sorted set of provers, joined by ``_``
+    (``koika_acl2``, ``koika_mc``, ``acl2_mc``, ``koika_acl2_mc``).
+    Order-insensitive; handles the macron spelling and hyphens.
     """
     if not backend:
         return None
-    b = backend.lower().replace("ō", "o")
-    if b in ("koika_acl2", "koika-acl2", "cowork", "co-work"):
+    b = backend.lower().replace("ō", "o").replace("-", "_")
+    if b in _SINGLE_BACKENDS:
+        return _SINGLE_BACKENDS[b]
+    if b in ("cowork", "co_work", "co-work"):
         return "koika_acl2"
-    if b.startswith("koi"):
-        return "koika"
-    if b == "acl2":
-        return "acl2"
-    if b in ("model_checking", "modelchecking", "mc"):
-        return "model_checking"
-    return None
+    tokens = set()
+    for tok in b.split("_"):
+        if tok.startswith("koi"):
+            tokens.add("koika")
+        elif tok == "acl2":
+            tokens.add("acl2")
+        elif tok in ("mc", "model", "checking", "modelchecking"):
+            tokens.add("mc")
+    if not tokens:
+        return None
+    ordered = [t for t in _PROVER_ORDER if t in tokens]
+    if len(ordered) == 1:
+        return _PROVER_TO_SINGLE[ordered[0]]
+    return "_".join(ordered)
+
+
+def _backend_provers(canonical: Optional[str]) -> List[str]:
+    """Return the ordered list of provers for a canonical backend."""
+    return {
+        "koika": ["koika"],
+        "acl2": ["acl2"],
+        "model_checking": ["mc"],
+        "koika_acl2": ["koika", "acl2"],
+        "koika_mc": ["koika", "mc"],
+        "acl2_mc": ["acl2", "mc"],
+        "koika_acl2_mc": ["koika", "acl2", "mc"],
+    }.get(canonical, [])
 
 
 def _effective_backend(canonical: Optional[str], no_cowork: bool, acl2_only: bool = False) -> Optional[str]:
-    """Apply the single-backend ablation: downgrade koika_acl2 to Koika or ACL2."""
-    if no_cowork and canonical == "koika_acl2":
+    """Apply the single-backend ablation: downgrade a co-work backend to a
+    single prover (Koika or ACL2)."""
+    if no_cowork and canonical in ("koika_acl2", "koika_mc", "acl2_mc",
+                                   "koika_acl2_mc"):
         return "koika"
-    if acl2_only and canonical == "koika_acl2":
+    if acl2_only and canonical in ("koika_acl2", "koika_mc", "acl2_mc",
+                                   "koika_acl2_mc"):
         return "acl2"
     return canonical
 
@@ -87,7 +133,13 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
 )
     parser.add_argument("input", type=str, help="Path to the .isir file")
     parser.add_argument(
-        "--backend", "-b", choices=["koika", "acl2", "model_checking", "koika_acl2"], default=None,
+        "--backend", "-b",
+        choices=["koika", "acl2", "model_checking",
+                 "koika_acl2", "acl2_koika",
+                 "koika_mc", "mc_koika",
+                 "acl2_mc", "mc_acl2",
+                 "koika_acl2_mc", "mc_koika_acl2"],
+        default=None,
         help="Override backend for all obligations (otherwise uses obligation's backend)"
 )
     parser.add_argument("--out-dir", "-o", type=str, default=None,
@@ -125,8 +177,8 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
                         help="Enable MC lemma injection (model-checking gating) for Koika (ablation)")
     parser.add_argument("--no-mc-lemmas", action="store_true",
                         help="Disable MC lemma injection (ablation)")
-    parser.add_argument("--mc-engine", choices=["bmc", "induction"], default=None,
-                        help="Model-checking engine for MC-gating: bmc (bounded, unsound for invariants) or induction (IC3/k-induction, sound)")
+    parser.add_argument("--mc-prover", choices=["bmc", "induction", "abc_pdr", "ric3", "houdini"], default=None,
+                        help="Model-checking prover: bmc | induction | abc_pdr (IC3/PDR) | ric3 (AIGER) | houdini (ISIR SAT-gate); also INTERSCOPE_MC_PROVER")
     parser.add_argument("--mc-route", choices=["sby", "sat"], default="sat",
                         help="Model-checking route: sat (SMT induction over the full design, memories included; falls back to sby when unsolvable, with dual-encoder agreement on sby-compatible designs) or sby (cuttlec-extracted RTL, drops unsupported ops with warnings)")
     parser.add_argument("--mc-inputs", choices=["free", "driven"], default="free",
@@ -135,6 +187,19 @@ def _setup_arg_parser() -> argparse.ArgumentParser:
                         help="Disable the koika_acl2 co-work dispatch: downgrade to single-backend Koika (ablation)")
     parser.add_argument("--sat-gate", action="store_true",
                         help="Short-circuit inductive (always) obligations via the SAT gate before the ITP")
+    parser.add_argument("--houdini-assembler", action="store_true", default=False,
+                        help="Opt-in: Houdini lemma assembler after the gate returns PARK/FORWARD")
+    parser.add_argument("--houdini-no-target-filter", action="store_true", default=False,
+                        help="Experiment only: disable the assembler's target-entailment filter")
+    parser.add_argument("--relative-induction", action="store_true", default=False,
+                        help="Opt-in: COI-guided relative-induction decomposition (IND_STEP)")
+    parser.add_argument("--relative-induction-memory", action="store_true", default=False,
+                        help="Opt-in: allow relative induction on memory-bearing designs")
+    parser.add_argument("--houdini-mode", choices=["classic_largest", "property_directed"],
+                        default=None,
+                        help="Houdini assembler mode (config default: property_directed)")
+    parser.add_argument("--houdini-kill-switch", action="store_true", default=False,
+                        help="Emergency kill switch for all Houdini paths")
     parser.add_argument("--acl2-only", action="store_true",
                         help="Downgrade koika_acl2 to single-backend ACL2 (ablation); inductive (always) obligations are skipped")
     parser.add_argument("--dry-run", action="store_true",
@@ -316,10 +381,15 @@ def _print_summary(report: VerificationReport, show_proof: bool = False) -> None
     passed = sum(1 for o in report.obligations if o.status == Status.PASS)
     skipped = sum(1 for o in report.obligations if o.status == Status.SKIPPED)
     gated = sum(1 for o in report.obligations if o.status == Status.SAT_GATED)
+    cex_pruned = sum(1 for o in report.obligations
+                     if o.status == Status.FAIL and o.error_message
+                     and "counterexample" in o.error_message.lower())
     failed = len(report.obligations) - passed - skipped - gated
     parts = [f"{passed} passed", f"{failed} failed"]
     if gated:
         parts.append(f"{gated} sat-gated")
+    if cex_pruned:
+        parts.append(f"{cex_pruned} counterexample-pruned")
     if skipped:
         parts.append(f"{skipped} skipped")
     print(f"\n===== Verification Summary: {', '.join(parts)} =====\n")
@@ -334,6 +404,14 @@ def _print_summary(report: VerificationReport, show_proof: bool = False) -> None
     print(f"\n===== {'All properties hold' if failed == 0 else 'Some properties failed'} =====\n")
 
 
+def _configured_mc_prover(config):
+    """The configured mc prover (default config: ric3).  ``houdini`` is
+    ISIR-level and is collapsed to ``ric3`` for this RTL-level path."""
+    from isir.verification.model_checker import resolve_mc_prover
+    p = resolve_mc_prover(config)
+    return p if p in ("bmc", "induction", "abc_pdr", "ric3") else "ric3"
+
+
 def verify_spec(args: argparse.Namespace) -> int:
     """Execute the verify command."""
     log_level = "DEBUG" if args.debug else "INFO"
@@ -341,6 +419,16 @@ def verify_spec(args: argparse.Namespace) -> int:
 
     config = load_config()
     project_root = get_project_root()
+
+    from isir.utils.config_loader import apply_houdini_cli_overrides
+    apply_houdini_cli_overrides(config, args)
+    try:
+        from isir.utils.config_loader import format_houdini_config, houdini_config_hash
+        for _line in format_houdini_config(config):
+            logger.debug("%s", _line)
+        logger.debug("houdini_config_hash=%s", houdini_config_hash(config))
+    except Exception:
+        pass
 
     if getattr(args, "no_cowork", False) and getattr(args, "acl2_only", False):
         logger.error("--no-cowork and --acl2-only are mutually exclusive")
@@ -392,9 +480,9 @@ def verify_spec(args: argparse.Namespace) -> int:
         config.setdefault("provers", {}).setdefault("koika", {})["use_mc_lemmas"] = False
         logger.info("Ablation: MC lemma injection disabled")
 
-    if getattr(args, 'mc_engine', None):
-        config.setdefault("verification", {})["mc_engine"] = args.mc_engine
-        logger.info("MC-gating engine set to '%s' via --mc-engine", args.mc_engine)
+    if getattr(args, 'mc_prover', None):
+        config.setdefault("verification", {})["mc_prover"] = args.mc_prover
+        logger.info("MC prover set to '%s' via --mc-prover", args.mc_prover)
 
     try:
         _validate_config(config)
@@ -557,23 +645,22 @@ def verify_spec(args: argparse.Namespace) -> int:
     # Filter obligations by backend if specified
     if args.backend:
         target_backend = _canonical_backend(args.backend)
+        target_provers = set(_backend_provers(target_backend))
         filtered = []
         for po in obligations:
             engine = po.get("engine") if isinstance(po, dict) else getattr(po, "engine", "theorem_proving")
-            if target_backend == "model_checking":
-                if engine == "model_checking":
+            if engine == "model_checking":
+                # model_checking obligations are covered by any target whose
+                # prover set includes mc.
+                if "mc" in target_provers:
                     filtered.append(po)
             else:
                 po_backend = po.get("backend") if isinstance(po, dict) else getattr(po, "backend", None)
                 po_canon = _canonical_backend(po_backend)
-                # A single-backend request covers the corresponding side of
-                # co-work (`koika_acl2`) obligations too: `--backend koika`
-                # proves their Kōika side, `--backend acl2` their ACL2 side.
-                if po_canon == target_backend or (
-                        target_backend in ("koika", "acl2") and po_canon == "koika_acl2") or (
-                        target_backend == "koika_acl2" and po_canon in ("koika", "acl2")):
-                    # `koika_acl2` covers both pure single-backend obligations
-                    # and the co-work ones, so it is a valid default target.
+                # A target covers an obligation when they share at least one
+                # prover (a single backend proves its side of a co-work; a
+                # co-work proves any single side, and a 3-way proves any subset).
+                if po_canon and set(_backend_provers(po_canon)) & target_provers:
                     filtered.append(po)
         if not filtered:
             logger.warning(f"No proof obligations match backend '{args.backend}'.")
@@ -616,7 +703,12 @@ def verify_spec(args: argparse.Namespace) -> int:
         # side and so can consume the MC-proved invariant lemmas).
         for po in theorem_obligations:
             backend = po.get("backend") if isinstance(po, dict) else getattr(po, "backend", "")
-            if _canonical_backend(backend) in ("koika", "koika_acl2"):
+            canon = _canonical_backend(backend)
+            # koika/koika_acl2 consume MC lemmas; the combined mc backends need
+            # the koika-generated RTL for the MC prover.  The pure
+            # model_checking engine has its own RTL path, so it is excluded.
+            if canon in ("koika", "koika_acl2", "koika_mc", "acl2_mc",
+                         "koika_acl2_mc"):
                 koika_needs_mc_prep = True
                 break
 
@@ -709,13 +801,9 @@ def verify_spec(args: argparse.Namespace) -> int:
             downgrade_cowork = getattr(args, 'no_cowork', False) or _canonical_backend(args.backend) == "koika"
             acl2_only = getattr(args, 'acl2_only', False) or _canonical_backend(args.backend) == "acl2"
             canonical = _effective_backend(canonical, downgrade_cowork, acl2_only)
-            if canonical == "koika":
-                backends_needed.add("koika")
-            elif canonical == "acl2":
-                backends_needed.add("acl2")
-            elif canonical == "koika_acl2":
-                backends_needed.add("koika")
-                backends_needed.add("acl2")
+            for prover in _backend_provers(canonical):
+                if prover in ("koika", "acl2"):
+                    backends_needed.add(prover)   # mc needs no generated file
 
         if "koika" in backends_needed:
             coq_dir = out_dir / "coq"
@@ -770,12 +858,17 @@ def verify_spec(args: argparse.Namespace) -> int:
                 _gate_rows, _gate_metrics = run_gate(spec_module)
                 for _gr in _gate_rows:
                     sat_gate_results[_gr.property] = _gr
-                gated = sum(1 for _gr in _gate_rows
-                            if _gr.evidence_action is EvidenceAction.PROVE_STEP)
+                _handled = _gate_metrics.handled_count()
+                _cex = _gate_metrics.hard_actions.get("report_cex", 0)
                 logger.info(
-                    "SAT gate: %d always obligation(s), %d gated (inductive pair), "
+                    "SAT gate: %d branches, %d handled (%.1f%%): "
+                    "%d sat-gated + %d counterexample-pruned (%d base, %d cti); "
                     "coverage %.2f",
-                    _gate_metrics.eligible_pre, gated, _gate_metrics.coverage(),
+                    _gate_metrics.eligible_pre, _handled,
+                    _gate_metrics.resolution_rate() * 100,
+                    _handled - _cex, _cex,
+                    _gate_metrics.cex_base_count, _gate_metrics.cex_cti_count,
+                    _gate_metrics.coverage(),
 )
             except Exception as e:  # noqa: BLE001
                 logger.warning("SAT gate pre-filter failed; falling through to the ITP: %s", e)
@@ -805,6 +898,17 @@ def verify_spec(args: argparse.Namespace) -> int:
                         error_message=None,
 ))
                     continue
+                if _gr.evidence_action is not None and _gr.evidence_action.value == "report_cex":
+                    logger.info(
+                        "Counterexample found for '%s' (base entail SAT): skipping ITP", prop_name,
+)
+                    results.append(ProofObligationResult(
+                        property=prop_name,
+                        status=Status.FAIL,
+                        backend="sat_gate",
+                        error_message="counterexample found (REPORT_CEX)",
+))
+                    continue
             logger.info(f"Proving '{prop_name}' with backend {canonical}")
 
             start_time = time.time()
@@ -812,138 +916,114 @@ def verify_spec(args: argparse.Namespace) -> int:
             po_context["obligation"] = po
 
             cowork_result = None
-            if canonical == "koika":
+            prop_kind = _property_kind(spec_module, prop_name)
+            provers = _backend_provers(canonical)
+            koika_ctx = None
+            acl2_ctx = None
+            prover_fns: Dict[str, Callable[[], ProofResult]] = {}
+
+            if "koika" in provers:
                 if "koika" not in backend_files:
                     logger.error("Coq file not generated; cannot prove.")
                     results.append(ProofObligationResult(
-                        property=prop_name,
-                        status=Status.ERROR,
-                        backend=canonical,
-                        error_message="Coq file missing"
-))
+                        property=prop_name, status=Status.ERROR,
+                        backend=canonical, error_message="Coq file missing"))
                     continue
-                po_context["coq_file_path"] = backend_files["koika"]
-                po_context["theorem_name"] = f"{prop_name}_proved"
-            elif canonical == "acl2":
-                if "acl2" not in backend_files:
-                    logger.error("ACL2 file not generated; cannot prove.")
-                    results.append(ProofObligationResult(
-                        property=prop_name,
-                        status=Status.ERROR,
-                        backend=canonical,
-                        error_message="ACL2 file missing"
-))
-                    continue
-                po_context["acl2_file_path"] = backend_files["acl2"]
-                po_context["theorem_name"] = f"{prop_name}_correct"
-                statement = _extract_acl2_statement(acl2_mod, prop_name)
-                po_context["theorem_statement"] = statement
-                # Inductive (always) obligations need induction; ACL2 can only
-                # skip-proof them, so under single-backend ACL2 they are skipped
-                # (mirrors the co-work "ACL2 cannot prove induction" gating).
-                if _property_kind(spec_module, prop_name) == "always":
-                    logger.info(
-                        "Skipping inductive obligation '%s' (kind=always): "
-                        "ACL2 cannot prove induction", prop_name,
-)
-                    results.append(ProofObligationResult(
-                        property=prop_name,
-                        status=Status.SKIPPED,
-                        backend=canonical,
-                        error_message="ACL2 cannot prove induction (skipped under single-backend ACL2)",
-))
-                    continue
-            else:  # koika_acl2 co-work
-                if "koika" not in backend_files or "acl2" not in backend_files:
-                    logger.error("Coq/ACL2 files not generated; cannot co-work.")
-                    results.append(ProofObligationResult(
-                        property=prop_name,
-                        status=Status.ERROR,
-                        backend=canonical,
-                        error_message="Coq/ACL2 files missing"
-))
-                    continue
-                po_context["coq_file_path"] = backend_files["koika"]
-                po_context["acl2_file_path"] = backend_files["acl2"]
-                po_context["theorem_statement"] = _extract_acl2_statement(acl2_mod, prop_name)
-                logger.info("Co-work (koika_acl2): dispatching both provers concurrently for '%s'", prop_name)
-                from isir.verification.cowork import run_cowork
                 koika_ctx = dict(po_context)
+                koika_ctx["coq_file_path"] = backend_files["koika"]
                 koika_ctx["theorem_name"] = f"{prop_name}_proved"
                 koika_ctx.pop("acl2_file_path", None)
                 koika_ctx.pop("theorem_statement", None)
-                acl2_ctx = dict(po_context)
-                acl2_ctx["theorem_name"] = f"{prop_name}_correct"
-                acl2_ctx.pop("coq_file_path", None)
-                prop_kind = _property_kind(spec_module, prop_name)
                 if prop_kind == "always":
-                    # Inductive safety/invariant properties need induction; ACL2 can
-                    # only skip-proof them, so its half of the co-work is wasted
-                    # work.  Prove with Koika alone.
-                    logger.info(
-                        "Inductive property '%s' (kind=%s): proving with Koika only "
-                        "(ACL2 cannot prove induction)", prop_name, prop_kind,
-)
                     # Share the ACL2-proved transition step-identities into this
                     # induction so Koika can `Hint Resolve` them.
                     koika_ctx["shared_lemmas"] = list(shared_step_lemmas)
-                    cowork_result = proof_skill.prove({**po, "backend": "koika"}, koika_ctx)
-                else:
-                    # Bound each side so a slow loser can't hold resources forever;
-                    # run_cowork returns on the FIRST success (first-wins).
-                    # For combinational/transition (step-identity) kinds, ACL2's
-                    # fast path is the combinational hint (no generalization),
-                    # not the :induct t skeleton + full PERF traversal.
-                    def _acl2_side() -> ProofResult:
-                        if prop_kind == "transition":
-                            # Step-identity: ACL2's :induct t skeleton closes it fast.
-                            # Skip the (slow) PERF traversal and go straight to the
-                            # linear prover.
-                            return proof_skill._prove_linear(
-                                {**po, "backend": "acl2"}, acl2_ctx, "acl2")
-                        return proof_skill.prove({**po, "backend": "acl2"}, acl2_ctx)
-                    cw = run_cowork(
-                        lambda: proof_skill.prove({**po, "backend": "koika"}, koika_ctx),
-                        _acl2_side,
-                        timeout=60,
-)
-                    cowork_result = ProofResult(
-                        success=cw.success,
-                        proof_script=cw.proof_script,
-                        error_message=cw.error_message,
-                        auxiliary_lemmas=cw.auxiliary_lemmas,
-                        metadata=cw.metadata,
-                        duration=time.time() - start_time,
-                        backend="koika_acl2",
-)
-                    if not cw.success:
-                        # Both backends failed on the same sub-goal: reflect (LLM
-                        # proposes a complete Coq script) then re-dispatch + re-prove.
-                        from isir.verification.cowork import cowork_retry
-                        retry = cowork_retry(
-                            cw, proof_skill.llm,
-                            lambda s: proof_skill._prove_linear(
-                                {**po, "backend": "koika"}, koika_ctx, "koika",
-                                initial_script=s,
-),
-)
-                        if retry is not None:
-                            retry.metadata["cross_backend_reflection"] = retry.proof_script or ""
-                            cowork_result = retry
-                            logger.info(
-                                "Co-work reflection proved '%s' (neither backend alone could)",
-                                prop_name,
-)
+                def _koika_fn(ctx=koika_ctx):
+                    return proof_skill.prove({**po, "backend": "koika"}, ctx)
+                prover_fns["koika"] = _koika_fn
 
-                    # Lemma-share: a proved transition step-identity is a reusable
-                    # combinational lemma for later `always` inductions.
-                    if prop_kind == "transition" and cowork_result.success:
-                        shared_step_lemmas.append(f"{prop_name}_proved")
+            if "acl2" in provers:
+                if "acl2" not in backend_files:
+                    logger.error("ACL2 file not generated; cannot prove.")
+                    results.append(ProofObligationResult(
+                        property=prop_name, status=Status.ERROR,
+                        backend=canonical, error_message="ACL2 file missing"))
+                    continue
+                acl2_ctx = dict(po_context)
+                acl2_ctx["acl2_file_path"] = backend_files["acl2"]
+                acl2_ctx["theorem_name"] = f"{prop_name}_correct"
+                acl2_ctx.pop("coq_file_path", None)
+                acl2_ctx["theorem_statement"] = _extract_acl2_statement(acl2_mod, prop_name)
+                def _acl2_fn(ctx=acl2_ctx):
+                    if prop_kind == "always":
+                        # ACL2 cannot prove induction; its half is wasted work.
+                        return ProofResult(success=False,
+                                           error_message="ACL2 cannot prove induction",
+                                           backend="acl2")
+                    if prop_kind == "transition":
+                        # Step-identity: ACL2's :induct t skeleton closes it fast.
+                        return proof_skill._prove_linear(
+                            {**po, "backend": "acl2"}, ctx, "acl2")
+                    return proof_skill.prove({**po, "backend": "acl2"}, ctx)
+                prover_fns["acl2"] = _acl2_fn
+
+            if "mc" in provers:
+                mc_ctx = dict(po_context)
+                def _mc_fn(ctx=mc_ctx):
+                    if prop_kind != "always":
+                        return ProofResult(success=False,
+                                           error_message="MC inapplicable to non-invariant obligation",
+                                           backend="mc")
+                    return proof_skill.prove({**po, "engine": "model_checking"}, ctx)
+                prover_fns["mc"] = _mc_fn
+
+            # single-backend ACL2 on an `always` obligation: skip (cannot prove).
+            if (len(prover_fns) == 1 and "acl2" in prover_fns
+                    and prop_kind == "always"):
+                logger.info(
+                    "Skipping inductive obligation '%s' (kind=always): "
+                    "ACL2 cannot prove induction", prop_name)
+                results.append(ProofObligationResult(
+                    property=prop_name, status=Status.SKIPPED, backend=canonical,
+                    error_message="ACL2 cannot prove induction (skipped under single-backend ACL2)"))
+                continue
+
+            if len(prover_fns) == 1:
+                cowork_result = next(iter(prover_fns.values()))()
+            else:
+                logger.info(
+                    "Co-work (%s): dispatching %d provers concurrently for '%s'",
+                    canonical, len(prover_fns), prop_name)
+                from isir.verification.cowork import run_cowork_multi
+                cw = run_cowork_multi(prover_fns, timeout=60)
+                cowork_result = ProofResult(
+                    success=cw.success, proof_script=cw.proof_script,
+                    error_message=cw.error_message,
+                    auxiliary_lemmas=cw.auxiliary_lemmas, metadata=cw.metadata,
+                    duration=time.time() - start_time, backend=canonical)
+                if not cw.success and koika_ctx is not None:
+                    # All failed on the same sub-goal: reflect (LLM proposes a
+                    # complete Coq script) then re-dispatch + re-prove.
+                    from isir.verification.cowork import cowork_retry
+                    retry = cowork_retry(
+                        cw, proof_skill.llm,
+                        lambda s: proof_skill._prove_linear(
+                            {**po, "backend": "koika"}, koika_ctx, "koika",
+                            initial_script=s))
+                    if retry is not None:
+                        retry.metadata["cross_backend_reflection"] = retry.proof_script or ""
+                        cowork_result = retry
                         logger.info(
-                            "Shared step-identity '%s_proved' for later inductions",
-                            prop_name,
-)
+                            "Co-work reflection proved '%s' (no backend alone could)",
+                            prop_name)
 
+            # Lemma-share: a proved transition step-identity is a reusable
+            # combinational lemma for later `always` inductions.
+            if prop_kind == "transition" and cowork_result.success:
+                shared_step_lemmas.append(f"{prop_name}_proved")
+                logger.info(
+                    "Shared step-identity '%s_proved' for later inductions",
+                    prop_name)
             if cowork_result is not None:
                 result = cowork_result
             else:
@@ -1157,10 +1237,19 @@ def verify_spec(args: argparse.Namespace) -> int:
                 rtl_str = _force_inputs_rtl_str(rtl_str, spec_module)
                 prop_rtl = mc_dir / "rtl" / f"{design_name}_{prop}.v"
                 prop_rtl.write_text(rtl_str, encoding="utf-8")
-                mc_result = run_model_check(
-                    rtl_path=prop_rtl,
-                    assertions_path=None,
-                    top_module=design_name
+                mc_prover = _configured_mc_prover(config)
+                if mc_prover in ("abc_pdr", "ric3"):
+                    mc_result = run_ic3_model_check(
+                        rtl_path=prop_rtl,
+                        top_module=design_name,
+                        backend=mc_prover,
+)
+                else:
+                    mc_result = run_model_check(
+                        rtl_path=prop_rtl,
+                        assertions_path=None,
+                        top_module=design_name,
+                        engine=mc_prover,
 )
             except Exception as e:
                 logger.error(f"Model checking failed for {prop}: {e}")

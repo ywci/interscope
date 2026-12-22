@@ -226,6 +226,15 @@ class TestVerifyTheoremProving:
 
 
 class TestVerifyModelChecking:
+    @pytest.fixture(autouse=True)
+    def _patch_last_lowered(self):
+        # The non-vacuity guard reads koika_to_rtl's global last-lowered rule
+        # count, which is 0 in an isolated unit run -> "vacuous design".  Pin it
+        # non-zero so the guard passes deterministically.
+        with patch("isir.lowering.koika_to_rtl.get_last_lowered_rule_count",
+                   return_value=1):
+            yield
+
     @patch("isir.cli.verify.run_model_check")
     @patch("isir.cli.verify.koika_to_rtl_convert")
     @patch("isir.cli.verify.convert_ast_to_isir_module")
@@ -235,7 +244,7 @@ class TestVerifyModelChecking:
         "isir.cli.verify.load_config",
         return_value={
             "directories": {"build": "build"},
-            "verification": {"bmc_max_depth": 100},
+            "verification": {"bmc_max_depth": 100, "mc_prover": "bmc"},
             "proof": {"perf": {"enabled": False}},
         }
 )
@@ -303,7 +312,7 @@ class TestVerifyModelChecking:
         "isir.cli.verify.load_config",
         return_value={
             "directories": {"build": "build"},
-            "verification": {"bmc_max_depth": 100},
+            "verification": {"bmc_max_depth": 100, "mc_prover": "bmc"},
             "proof": {"perf": {"enabled": False}},
         }
 )
@@ -420,7 +429,7 @@ class TestVerifyModelChecking:
         "isir.cli.verify.load_config",
         return_value={
             "directories": {"build": "build"},
-            "verification": {"bmc_max_depth": 100},
+            "verification": {"bmc_max_depth": 100, "mc_prover": "bmc"},
             "proof": {"perf": {"enabled": False}},
         },
 )
@@ -498,7 +507,7 @@ class TestVerifyModelChecking:
         "isir.cli.verify.load_config",
         return_value={
             "directories": {"build": "build"},
-            "verification": {"bmc_max_depth": 100},
+            "verification": {"bmc_max_depth": 100, "mc_prover": "bmc"},
             "proof": {"perf": {"enabled": False}},
             "provers": {"koika": {"use_mc_lemmas": True}},
         },

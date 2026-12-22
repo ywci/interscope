@@ -40,3 +40,33 @@ class TestAblationFlags:
         assert _property_kind(spec, "p_safety") == "always"   # inductive
         assert _property_kind(spec, "p_comb") == "combinational"
         assert _property_kind(spec, "missing") is None
+
+
+def test_backend_prover_sets_and_aliases():
+    from itertools import permutations
+    from isir.cli.verify import _canonical_backend, _backend_provers
+
+    assert _backend_provers("koika") == ["koika"]
+    assert _backend_provers("acl2") == ["acl2"]
+    assert _backend_provers("model_checking") == ["mc"]
+    assert _backend_provers("koika_acl2") == ["koika", "acl2"]
+    assert _backend_provers("koika_mc") == ["koika", "mc"]
+    assert _backend_provers("acl2_mc") == ["acl2", "mc"]
+    assert _backend_provers("koika_acl2_mc") == ["koika", "acl2", "mc"]
+
+    # 3-way: every permutation of {koika, acl2, mc} is the same backend.
+    for perm in permutations(["koika", "acl2", "mc"]):
+        assert _canonical_backend("_".join(perm)) == "koika_acl2_mc"
+
+    # 2-way: every permutation of each pair is the same backend.
+    for pair, canonical in [(("koika", "acl2"), "koika_acl2"),
+                            (("acl2", "mc"), "acl2_mc"),
+                            (("koika", "mc"), "koika_mc")]:
+        assert _canonical_backend("_".join(pair)) == canonical
+        assert _canonical_backend("_".join(reversed(pair))) == canonical
+
+    # single + legacy aliases
+    assert _canonical_backend("mc") == "model_checking"
+    assert _canonical_backend("modelchecking") == "model_checking"
+    assert _canonical_backend("cowork") == "koika_acl2"
+    assert _canonical_backend("kōika_acl2") == "koika_acl2"

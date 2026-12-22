@@ -4,7 +4,7 @@
 # a pair: coverage is the honest number, firing rate is only a plumbing check.
 
 from dataclasses import dataclass, field
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass
@@ -15,12 +15,15 @@ class GateMetrics:
     status_histogram: Dict[str, int] = field(default_factory=dict)
     unknown_reasons: Dict[str, int] = field(default_factory=dict)
     hard_actions: Dict[str, int] = field(default_factory=dict)
+    cex_base_count: int = 0      # base-entail counterexamples (REPORT_CEX)
+    cex_cti_count: int = 0       # reachable-CTI counterexamples (REPORT_CEX)
     park_count: int = 0
     resurrect_count: int = 0
     resurrect_lost: int = 0
     cert_pending: int = 0
     cert_reuse_count: int = 0
     backpressure: int = 0
+    houdini_metrics: Optional[Any] = None   # HoudiniMetrics (lazy)
 
     def coverage(self) -> float:
         return (self.gateable / self.eligible_pre) if self.eligible_pre else 0.0
@@ -31,6 +34,16 @@ class GateMetrics:
     def coverage_firing_pair(self) -> Tuple[float, float]:
         """The honest pair: (coverage, firing_rate)."""
         return (self.coverage(), self.firing_rate())
+
+    def handled_count(self) -> int:
+        """Branches the gate actually resolved (SAT_GATED + CEX_FOUND)."""
+        return sum(self.hard_actions.get(k, 0)
+                   for k in ("prove_step", "prove_base",
+                             "close_vacuous", "report_cex"))
+
+    def resolution_rate(self) -> float:
+        """Fraction of eligible branches resolved (SAT_GATED + CEX_FOUND)."""
+        return (self.handled_count() / self.eligible_pre) if self.eligible_pre else 0.0
 
     def record_call(self, status: str) -> None:
         self.calls += 1

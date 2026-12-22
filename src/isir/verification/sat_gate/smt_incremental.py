@@ -1,3 +1,5 @@
+# src/isir/verification/sat_gate/smt_incremental.py
+#
 # Incremental z3 sessions for the SAT gate: the design-level preamble
 # (declarations + the transition relation + environment assumptions) is sent
 # once; each property's query is a push/check/pop cycle, so repeated queries
@@ -7,6 +9,7 @@
 # pseudo-tty (`script -q /dev/null`) when available, making responses
 # line-buffered; a reader thread + per-round timeout keeps a broken session
 # from hanging the caller.
+
 import queue
 import re
 import subprocess

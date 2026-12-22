@@ -7,7 +7,9 @@ import copy
 import pytest
 import yaml
 from pathlib import Path
-from isir.cli.validate_config import validate_config, _setup_arg_parser
+from isir.cli.validate_config import (
+    validate_config, _setup_arg_parser, _check_verification_config,
+)
 
 
 def _write_config(tmp_path, data) -> Path:
@@ -126,3 +128,42 @@ class TestValidateConfig:
         assert validate_config(_write_config(tmp_path, cfg), verbose=True) is True
         out = capsys.readouterr().out
         assert "'dimensions' list is empty" in out
+
+
+class TestVerificationConfigCheck:
+    def _valid(self):
+        return {"verification": {"mc_prover": "ric3"}}
+
+    def test_valid_mc_prover(self, tmp_path):
+        cfg = self._valid()
+        p = _write_config(tmp_path, cfg)
+        assert validate_config(p, verbose=False) is True
+        assert _check_verification_config(cfg) == []
+
+    def test_invalid_mc_prover(self, tmp_path):
+        cfg = self._valid()
+        cfg["verification"]["mc_prover"] = "nonsense"
+        p = _write_config(tmp_path, cfg)
+        assert validate_config(p, verbose=False) is False
+        assert any("mc_prover" in e for e in _check_verification_config(cfg))
+
+    def test_hyphenated_mc_prover_is_normalized(self, tmp_path):
+        cfg = self._valid()
+        cfg["verification"]["mc_prover"] = "abc-pdr"
+        p = _write_config(tmp_path, cfg)
+        assert validate_config(p, verbose=False) is True
+        assert _check_verification_config(cfg) == []
+
+    def test_houdini_mc_prover_is_valid(self, tmp_path):
+        cfg = self._valid()
+        cfg["verification"]["mc_prover"] = "houdini"
+        p = _write_config(tmp_path, cfg)
+        assert validate_config(p, verbose=False) is True
+        assert _check_verification_config(cfg) == []
+
+    def test_deprecated_ic3_backend_still_validated(self, tmp_path):
+        cfg = self._valid()
+        cfg["verification"]["ic3_backend"] = "bogus"
+        p = _write_config(tmp_path, cfg)
+        assert validate_config(p, verbose=False) is False
+        assert any("ic3_backend" in e for e in _check_verification_config(cfg))

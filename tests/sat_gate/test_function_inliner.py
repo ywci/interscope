@@ -1,29 +1,42 @@
 # tests/sat_gate/test_function_inliner.py
 
 from isir.verification.sat_gate.function_inliner import (
-    functions_of, inline_functions, sexpr_to_string,
+    inline_functions, uf_functions_of, _type_width,
 )
 
 
-def test_builtin_min_max_clamp():
-    fns = {}
-    assert sexpr_to_string(inline_functions("(min (read a) (read b))", fns)) == \
-        "(clamp min (read a) (read b))"
-    assert sexpr_to_string(inline_functions("(max (read a) (read b))", fns)) == \
-        "(clamp max (read a) (read b))"
-    assert sexpr_to_string(inline_functions("(clamp8 (read x))", fns)) == \
-        "(clamp min (read x) 255)"
+def test_type_width_bool_and_bits():
+    assert _type_width("bool") == 1
+    assert _type_width("bits<8>") == 8
+    assert _type_width("bits<16>") == 16
+    assert _type_width("") is None
+    assert _type_width("weird") is None
 
 
-def test_user_defined_function_substitution():
-    fns = {"l1i_has_line": {"params": ["s", "a", "ra"],
-                            "body": "(and (neq s 0) (eq a ra))"}}
-    out = inline_functions("(l1i_has_line (read st) (read addr) (read req))", fns)
-    assert sexpr_to_string(out) == \
-        "(and (neq (read st) 0) (eq (read addr) (read req)))"
+def test_inline_mutual_recursion_terminates():
+    # f(x) = g(x); g(x) = f(x) -- both unflagged -> depth cap must terminate
+    funcs = {
+        "f": {"params": ["x"], "body": "(g x)", "recursive": False},
+        "g": {"params": ["x"], "body": "(f x)", "recursive": False},
+    }
+    # returns the un-inlined form (contains a remaining call), no infinite loop
+    out = inline_functions("(f (read a))", funcs)
+    assert isinstance(out, list)
 
 
-def test_recursive_function_is_skipped():
-    fns = {"f": {"params": ["x"], "body": "(f x)", "recursive": True}}
-    # functions_of would have skipped it; here the inline must leave the call.
-    assert sexpr_to_string(inline_functions("(f a)", fns)) == "(f a)"
+class _FnModule:
+    functions = [
+        {"name": "sigmoid", "params": [{"name": "x", "type": "bits<8>"}],
+         "return": "bits<8>", "recursive": False, "body": ""},
+        {"name": "pred", "params": [{"name": "x", "type": "bool"}],
+         "return": "bool", "recursive": False, "body": ""},
+        {"name": "inlined", "params": [{"name": "x", "type": "bits<4>"}],
+         "return": "bits<4>", "recursive": False, "body": "(add x 1)"},
+    ]
+
+
+def test_uf_functions_of_handles_bool_and_skips_inlined():
+    uf = uf_functions_of(_FnModule())
+    assert uf["sigmoid"] == ([8], 8)
+    assert uf["pred"] == ([1], 1)
+    assert "inlined" not in uf

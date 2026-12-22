@@ -1,7 +1,10 @@
+# src/isir/verification/sat_gate/sat_cache_store.py
+#
 # Persistent cache for compiled transition fragments: the bit-blasted T
 # relation is a pure function of (transitions, widths, logic), so its DIMACS
 # clauses + symbol table are stored under build/sat_cache/ keyed by a content
 # hash.  Cold processes (fresh verify runs) reuse the compilation work.
+
 import hashlib
 import json
 import pickle

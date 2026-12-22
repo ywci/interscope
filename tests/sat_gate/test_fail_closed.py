@@ -25,3 +25,10 @@ def test_lower_rejects_unsupported_term():
     blaster = BitBlaster()
     with pytest.raises(ValueError):
         lower_term("(rshift a 2)", blaster, {"a": 4})
+
+
+def test_classify_accepts_lte_gte_aliases():
+    # lte/gte are SMT-route aliases of le/ge (accepted by smt_encode); they
+    # must not be rejected by the classifier.
+    assert classify_predicate("(lte (read x) 5)") is None
+    assert classify_predicate("(gte (read x) 5)") is None

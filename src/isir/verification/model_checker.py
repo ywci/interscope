@@ -4,6 +4,7 @@
 # (SymbiYosys / sby) to verify generated SVA assertions.
 # Supports BMC and induction (IC3-like) modes.
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -242,6 +243,7 @@ def _write_sby_file(
     ``-formal`` flag are important for correct handling of SystemVerilog
     Assertions by Yosys/SymbiYosys.
     """
+    _ABC_PDR = engine in ("abc_pdr", "abc-pdr", "pdr", "ic3")
     mode = "bmc" if engine == "bmc" else "prove"
     options = f"mode {mode}\ndepth {depth}\ntimeout {timeout}"
 
@@ -268,11 +270,12 @@ def _write_sby_file(
 )
         files = f"{assertions_path}\n{rtl_path}"
 
+    engines = "abc pdr" if _ABC_PDR else "smtbmc z3"
     content = f"""[options]
 {options}
 
 [engines]
-smtbmc z3
+{engines}
 
 [script]
 {script}
@@ -395,7 +398,12 @@ def run_mc_audit(
     assertions_file.write_text(sva_code, encoding="utf-8")
     logger.info("Generated audit RTL (%s) and SVA (%s).", rtl_file, assertions_file)
 
-    # 3. Run SymbiYosys.
+    # 3. Run SymbiYosys (or the selected IC3 backend for engine="induction").
+    if engine in ("induction", "ic3"):
+        return run_ic3_model_check(
+            rtl_file, design_name,
+            backend=resolve_ic3_backend(), depth=depth, timeout=timeout,
+            assertions_path=assertions_file)
     return run_model_check(
         rtl_file,
         assertions_file,
@@ -404,3 +412,199 @@ def run_mc_audit(
         depth=depth,
         timeout=timeout,
 )
+
+
+IC3_BACKENDS = ("abc_pdr", "ric3")
+MC_PROVERS = ("bmc", "induction", "abc_pdr", "ric3", "houdini")
+
+
+def resolve_mc_prover(config: Optional[dict] = None) -> str:
+    """Resolve the mc prover: env ``INTERSCOPE_MC_PROVER`` > config
+    ``verification.mc_prover`` > (deprecated ``verification.ic3_backend``)
+    > default ``"ric3"``."""
+    import os
+    env = os.environ.get("INTERSCOPE_MC_PROVER")
+    if env:
+        env = env.strip().lower().replace("-", "_")
+        if env in MC_PROVERS:
+            return env
+    if config is None:
+        try:
+            config = get_config()
+        except Exception:
+            config = {}
+    ver = config.get("verification") or {}
+    val = ver.get("mc_prover")
+    if isinstance(val, str):
+        val = val.strip().lower().replace("-", "_")
+        if val in MC_PROVERS:
+            return val
+    old = ver.get("ic3_backend")
+    if isinstance(old, str):
+        old = old.strip().lower().replace("-", "_")
+        if old in IC3_BACKENDS:
+            return old
+    return "ric3"
+
+
+def resolve_ic3_backend(config: Optional[dict] = None) -> str:
+    """Deprecated: return only the RTL-level IC3 backend (``abc_pdr`` |
+    ``ric3``).  ``houdini`` (and any non-IC3 prover) collapses to ``ric3``.
+    Honors the legacy ``INTERSCOPE_IC3_BACKEND`` env var for back-compat."""
+    import os
+    env = os.environ.get("INTERSCOPE_IC3_BACKEND")
+    if env:
+        env = env.strip().lower().replace("-", "_")
+        if env in IC3_BACKENDS:
+            return env
+    r = resolve_mc_prover(config)
+    return r if r in IC3_BACKENDS else "ric3"
+
+
+def _ric3_binary() -> Optional[str]:
+    """Locate the rIC3 binary (third_party/bin first, then PATH)."""
+    names = ("ric3", "rIC3")
+    candidates = []
+    for parent in (Path(__file__).resolve().parents[1],
+                   Path(__file__).resolve().parents[3]):
+        for n in names:
+            candidates.append(parent / "third_party" / "bin" / n)
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    for n in names:
+        found = shutil.which(n)
+        if found:
+            return found
+    return None
+
+
+def _write_ic3_aiger(rtl_path: Path, top_module: str, aig_path: Path,
+                      timeout: int = 120,
+                      assertions_path: Optional[Path] = None,
+                      zinit: bool = True) -> Optional[str]:
+    """Emit the AIGER the IC3 backends (rIC3, B7 clause mining) consume via the same prep flow sby uses.
+
+    ``zinit=False`` keeps real FF init values (no ``-zinit`` init inputs); this
+    preserves latch semantics for the B7 clause-mining path where ABC's fold is
+    reimplemented in ``sat_gate/aiger.py``.
+    """
+    yosys = shutil.which("yosys")
+    if not yosys:
+        return "yosys not found"
+    _reads = [f'read_verilog -sv -formal "{rtl_path}"']
+    if assertions_path is not None:
+        _reads.append(f'read_verilog -sv -formal "{assertions_path}"')
+    _ff = "formalff -setundef -clk2ff" + ("" if zinit else "") + " -hierarchy"
+    _ff2 = "formalff -clk2ff" + (" -ff2anyinit" if zinit else "")
+    _wa = ("write_aiger -I -B -zinit -no-startoffset"
+           if zinit else "write_aiger -I -B -no-startoffset")
+    script = "\n".join(_reads + [
+        f"prep -top {top_module}",
+        "scc -select", "simplemap", "select -clear", "memory_nordff",
+        "async2sync", "opt_clean",
+        _ff,
+        "chformal -live -fair -cover -remove",
+        "opt_clean", "check", "setundef -undriven -anyseq", "opt -fast",
+        "delete */t:$print", "hierarchy -simcheck", "formalff -assume",
+        "flatten", "setundef -undriven -anyseq", "setattr -unset keep",
+        "delete -output", "opt -full", "techmap", "opt -fast",
+        "memory_map -formal", _ff2,
+        "simplemap", "dffunmap", "aigmap", "opt_clean",
+        f'{_wa} -symbols "{aig_path}"',
+    ])
+    try:
+        proc = subprocess.run([yosys, "-q", "-p", script],
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return str(e)
+    if proc.returncode != 0 or not aig_path.exists():
+        return (proc.stderr or proc.stdout or "yosys write_aiger failed")[-500:]
+    return None
+
+
+def _parse_ric3_result(output: str) -> str:
+    """Map rIC3 verdict lines to a status.
+
+    1.5.2 prints plain ``UNSAT`` / ``SAT`` / ``UNKNOWN`` lines; multi-property
+    runs may prefix them as ``P0: UNSAT``.
+    """
+    for line in output.splitlines():
+        line = line.strip()
+        res = line.split(":", 1)[1].strip() if ":" in line else line
+        if res == "UNSAT":
+            return "proved"
+        if res == "SAT" or res.startswith("SAT("):
+            return "disproved"
+    return "inconclusive"
+
+
+def run_ic3_model_check(rtl_path: Path, top_module: str,
+                        backend: Optional[str] = None,
+                        depth: Optional[int] = None,
+                        timeout: Optional[int] = None,
+                        assertions_path: Optional[Path] = None
+                        ) -> Dict[str, Any]:
+    """Run IC3 via the selected backend (``abc_pdr`` or ``ric3``)."""
+    backend = (backend or resolve_ic3_backend()).strip().lower().replace("-", "_")
+    if backend not in IC3_BACKENDS:
+        return {"success": False, "status": "error", "error":
+                f"unknown IC3 backend {backend!r}", "output": "",
+                "counterexample_trace": None, "duration": 0.0,
+                "details": {"backend": backend}}
+    if backend == "abc_pdr":
+        r = run_model_check(Path(rtl_path), assertions_path, top_module,
+                            engine="abc_pdr", depth=depth, timeout=timeout)
+        r.setdefault("details", {})["ic3_backend"] = "abc_pdr"
+        return r
+
+    # rIC3 path: emit AIGER, then `ric3 <aig> --engine ic3 [--time-limit N]`.
+    import tempfile
+    if timeout is None:
+        try:
+            timeout = get_config().get("verification", {}).get(
+                "formal_timeout", 300)
+        except Exception:
+            timeout = 300
+    start = time.time()
+    out = {"success": False, "status": "error", "error": None, "output": "",
+           "counterexample_trace": None, "duration": 0.0,
+           "details": {"ic3_backend": "ric3"}}
+    ric3 = _ric3_binary()
+    if not ric3:
+        out["error"] = "ric3 binary not found (run install.sh / cargo install rIC3)"
+        return out
+    td = tempfile.mkdtemp(prefix="isir_ric3_")
+    aig = Path(td) / "design.aig"
+    gen_timeout = timeout or 120
+    err = _write_ic3_aiger(Path(rtl_path), top_module, aig, timeout=gen_timeout,
+                            assertions_path=assertions_path)
+    if err:
+        out["error"] = f"aiger generation failed: {err}"
+        out["duration"] = time.time() - start
+        return out
+    cmd = [ric3, str(aig), "--engine", "ic3"]
+    if timeout:
+        cmd += ["--time-limit", str(int(timeout))]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=(timeout or 120) + 30)
+        stdout = (proc.stdout or "") + (proc.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        stdout = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        out["status"] = "inconclusive"
+        out["output"] = stdout[-2000:]
+        out["duration"] = time.time() - start
+        return out
+    except Exception as e:  # noqa: BLE001
+        out["error"] = str(e)
+        out["duration"] = time.time() - start
+        return out
+
+    status = _parse_ric3_result(stdout)
+    out["status"] = status
+    out["success"] = status == "proved"
+    out["output"] = stdout[-4000:]
+    out["duration"] = time.time() - start
+    out["details"].update({"engine": "ic3", "timeout": timeout})
+    return out

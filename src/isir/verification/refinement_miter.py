@@ -1,13 +1,15 @@
-"""Generic refinement-miter generator (capability: refinement_contract).
 
-Given an ISIR spec and a candidate RTL with the same interface, build a
-Verilog miter that instantiates the direct-lowered spec RTL and the candidate,
-exposes their register state via observation ports, and asserts state/output
-equality after a boot period.  `prove_refinement` checks the miter with
-sby (k-induction) — a proof over all states/inputs, not a bounded trace.
-
-Requires the candidate to follow the direct lowering's signal naming.
-"""
+# src/isir/verification/refinement_miter.py
+# 
+# Generic refinement-miter generator (capability: refinement_contract).
+# 
+# Given an ISIR spec and a candidate RTL with the same interface, build a
+# Verilog miter that instantiates the direct-lowered spec RTL and the candidate,
+# exposes their register state via observation ports, and asserts state/output
+# equality after a boot period.  `prove_refinement` checks the miter with
+# sby (k-induction) — a proof over all states/inputs, not a bounded trace.
+# 
+# Requires the candidate to follow the direct lowering's signal naming.
 
 from __future__ import annotations
 
@@ -221,7 +223,9 @@ def prove_refinement(spec_module, candidate_rtl_path, out_dir,
                      depth: Optional[int] = None,
                      candidate_state_names=None) -> RefinementMiterResult:
     """Build and formally check the refinement miter."""
-    from isir.verification.model_checker import run_model_check
+    from isir.verification.model_checker import (
+        run_model_check, run_ic3_model_check, resolve_ic3_backend,
+    )
 
     # The miter's invariant is inductive after the two-cycle boot; a deep BMC
     # base case is unnecessary and (with memories) expensive.  run_model_check
@@ -239,9 +243,16 @@ def prove_refinement(spec_module, candidate_rtl_path, out_dir,
             if getattr(s, "kind", "") == "memory"]
     caps += [m for m in mems if m not in set(caps)]
     try:
-        res = run_model_check(rtl_path=miter_path, assertions_path=None,
-                              top_module="refinement_miter", engine=engine,
-                              depth=depth)
+        # The miter with engine="induction" uses the selected IC3 backend
+        # (verification.ic3_backend, default ric3); other engines unchanged.
+        if engine in ("induction", "ic3"):
+            res = run_ic3_model_check(
+                rtl_path=miter_path, top_module="refinement_miter",
+                backend=resolve_ic3_backend(), depth=depth)
+        else:
+            res = run_model_check(rtl_path=miter_path, assertions_path=None,
+                                  top_module="refinement_miter", engine=engine,
+                                  depth=depth)
     except Exception as e:  # noqa: BLE001
         return RefinementMiterResult(status="error", miter_path=str(miter_path),
                                      message=str(e)[:300], compared=caps,
