@@ -74,7 +74,11 @@ def test_t3_certificate_marked_for_cnf_inductive_pair():
 
 def test_memory_base_entail_required(monkeypatch):
     import isir.verification.mc_smt as mc
+    import isir.verification.sat_gate.gate_runner as gr
     monkeypatch.setattr(mc, "_base_entail_memory", lambda *a, **k: "sat")
+    # force a cold result cache so the mock is exercised, not a stale hit
+    monkeypatch.setattr(gr.sat_cache_store, "load_result", lambda prefix, key: None)
+    monkeypatch.setattr(gr.sat_cache_store, "save_result", lambda prefix, key, status: None)
     rows, _ = run_gate(_load("fifo"))
     cb = [r for r in rows if r.property == "count_bound"][0]
     assert cb.base_status == "sat"
@@ -268,3 +272,18 @@ def test_cti_probe_is_cached_and_reused():
     a1 = [r.evidence_action.value if r.evidence_action else None for r in rows1]
     a2 = [r.evidence_action.value if r.evidence_action else None for r in rows2]
     assert a1 == a2
+
+
+def test_smt_and_membase_results_are_cached_and_reused():
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    from isir.verification.sat_gate.gate_runner import run_gate
+    # alu exercises the SMT fallback (mul/div); fifo exercises the memory base.
+    for design in ("alu", "fifo"):
+        m = convert_ast_to_isir_module(parse_isir(f"examples/{design}/{design}.isir").module)
+        rows1, _ = run_gate(m)
+        rows2, metrics2 = run_gate(m)
+        assert metrics2.smt_reuse_count + metrics2.membase_reuse_count >= 1
+        key = lambda r: (r.base_status, r.step_status,
+                         r.evidence_action.value if r.evidence_action else None)
+        assert [key(r) for r in rows1] == [key(r) for r in rows2]

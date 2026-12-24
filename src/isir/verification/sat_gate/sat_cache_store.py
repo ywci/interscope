@@ -130,3 +130,32 @@ def save_cti(key: str, reachable, replay: bool) -> None:
         _evict_if_needed()
     except Exception:
         pass
+
+
+def result_key(payload: dict) -> str:
+    """Content hash of a JSON payload (for a generic string-status result)."""
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def load_result(prefix: str, key: str) -> Optional[str]:
+    """Return the cached status string (e.g. sat/unsat/unknown), or None."""
+    path = _CACHE_DIR / f"{prefix}_{key}.json"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f).get("status")
+    except Exception:
+        return None
+
+
+def save_result(prefix: str, key: str, status: str) -> None:
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _CACHE_DIR / f"{prefix}_{key}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"status": status}, f)
+        tmp.replace(_CACHE_DIR / f"{prefix}_{key}.json")
+        _evict_if_needed()
+    except Exception:
+        pass

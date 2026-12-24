@@ -153,9 +153,19 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
             # P0.2: a step-only result cannot justify a hard action: check the
             # initiation (BASE_ENTAIL) query over the same QF_ABV encoding.
             try:
-                from isir.verification.mc_smt import _base_entail_memory
-                base_status = _base_entail_memory(
-                    init, inv, widths, memories, functions=functions)
+                _mb_key = sat_cache_store.result_key(
+                    {"init": sorted(init.items()), "inv": inv_str,
+                     "w": sorted(widths.items()), "m": sorted(memories.items()),
+                     "f": str(functions)})
+                cached_mb = sat_cache_store.load_result("membase", _mb_key)
+                if cached_mb is not None:
+                    base_status = cached_mb
+                    metrics.membase_reuse_count += 1
+                else:
+                    from isir.verification.mc_smt import _base_entail_memory
+                    base_status = _base_entail_memory(
+                        init, inv, widths, memories, functions=functions)
+                    sat_cache_store.save_result("membase", _mb_key, base_status)
             except Exception:
                 base_status = "unknown"
             # P0.1: the SMT result has no DRAT certificate -> no soundness-
@@ -208,19 +218,28 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
             else:
                 step = compile_ind_step(inv, _sliced, widths)
         except (ValueError, AssertionError) as e:
-            # fall back to the SMT route (handles shifts, multiplication, etc.)
-            from isir.verification.sat_gate.smt_encode import solve_smt_ind_step
-            try:
-                step_status = solve_smt_ind_step(inv, transitions, widths,
-                                                 functions=uf_functions)
-            except (ValueError, AssertionError) as e2:
-                metrics.record_unknown("compile")
-                results.append(GateResult(
-                    property=getattr(prop, "prop_name", "?"),
-                    base_status="unknown", step_status="unknown",
-                    evidence_action=None, reject_reason=str(e2),
+            # fall back to the SMT route (handles shifts, multiplication, etc.).
+            _smt_key = sat_cache_store.result_key(
+                {"inv": inv_str, "t": sorted(transitions.items()),
+                 "w": sorted(widths.items()), "f": str(uf_functions)})
+            cached_smt = sat_cache_store.load_result("smt", _smt_key)
+            if cached_smt is not None:
+                step_status = cached_smt
+                metrics.smt_reuse_count += 1
+            else:
+                from isir.verification.sat_gate.smt_encode import solve_smt_ind_step
+                try:
+                    step_status = solve_smt_ind_step(inv, transitions, widths,
+                                                     functions=uf_functions)
+                except (ValueError, AssertionError) as e2:
+                    metrics.record_unknown("compile")
+                    results.append(GateResult(
+                        property=getattr(prop, "prop_name", "?"),
+                        base_status="unknown", step_status="unknown",
+                        evidence_action=None, reject_reason=str(e2),
 ))
-                continue
+                    continue
+                sat_cache_store.save_result("smt", _smt_key, step_status)
             metrics.record_call(step_status)
             # P0.1: SMT (arranged for array/arith predicates) carries no DRAT
             # certificate -> FORWARD until a certification path exists.

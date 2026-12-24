@@ -18,6 +18,8 @@ class GateMetrics:
     cex_base_count: int = 0      # base-entail counterexamples (REPORT_CEX)
     cex_cti_count: int = 0       # reachable-CTI counterexamples (REPORT_CEX)
     cti_reuse_count: int = 0     # CTI-probe results reused from the on-disk cache
+    smt_reuse_count: int = 0     # SMT-fallback results reused from the on-disk cache
+    membase_reuse_count: int = 0  # memory-base results reused from the on-disk cache
     park_count: int = 0
     resurrect_count: int = 0
     resurrect_lost: int = 0
