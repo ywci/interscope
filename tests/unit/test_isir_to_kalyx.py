@@ -20,6 +20,8 @@ def test_generate_matches_kalyx_design_shape():
     assert "{{ write0(Kcount, (read0(Kcount) + |8`d1|)) }}" in code
     assert 'k_name := "kcount"' in code
     assert "desugar_action" in code and "k_regs" in code
+    # the latest kalyx k_design record requires the k_inputs field
+    assert "k_inputs := nil" in code
 
 
 def test_kalyx_supported_rejects_unknown_ops():
@@ -77,11 +79,59 @@ def test_multi_register_rule_and_sequence_shape():
     assert "seq2_reg_t := Kp | Kq" in code
 
 
-def test_kalyx_supported_rejects_input_bearing_designs():
+def test_kalyx_supported_accepts_input_bearing_designs():
     from isir.dialects import isir
-    from isir.lowering.isir_to_kalyx import kalyx_supported
+    from isir.lowering.isir_to_kalyx import kalyx_supported, generate
     mod = _counter()
     mod.inputs.append(isir.Interface(name="inc", direction="input", data_type="bool"))
+    assert kalyx_supported(mod) is None
+    assert 'k_inputs := (cons ("inc", 1) nil)' in generate(mod)
+
+
+def test_generate_input_design_matches_kalyx_inputdemo_shape():
+    from isir.dialects import isir
+    from isir.lowering.isir_to_kalyx import generate, kalyx_supported
+    mod = isir.SpecModule(name="inputdemo")
+    mod.inputs.append(isir.Interface(name="ra", direction="input", data_type="bits<32>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<32>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="track", condition="true",
+                                        actions=["(write r (read ra))"]))
+    assert kalyx_supported(mod) is None
+    code = generate(mod)
+    assert 'k_inputs := (cons ("ra", 32) nil)' in code
+    assert 'k_body := KWrite "r" (KInput "ra")' in code
+
+
+def test_compile_kalyx_input_design_end_to_end(tmp_path):
+    import pytest
+    if _kalyx_binary() is None:
+        pytest.skip("kalyx binary not built")
+    from isir.dialects import isir
+    from isir.cli.compile import _compile_kalyx
+    mod = isir.SpecModule(name="inputdemo2")
+    mod.inputs.append(isir.Interface(name="ra", direction="input", data_type="bits<32>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<32>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="track", condition="true",
+                                        actions=["(write r (add (read ra) 1))"]))
+    res = _compile_kalyx(mod, tmp_path, None)
+    assert res[0].success, res[0].error_message
+    text = (tmp_path / "inputdemo2.futil").read_text()
+    assert "component inputdemo2" in text and "ra" in text
+
+
+def test_kalyx_supported_rejects_unsupported_input_ops():
+    from isir.dialects import isir
+    from isir.lowering.isir_to_kalyx import kalyx_supported
+    mod = isir.SpecModule(name="inmul")
+    mod.inputs.append(isir.Interface(name="a", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="m", condition="true",
+        actions=["(write r (div (read a) 2))"]))
+    # div is not expressible in the low-level k_expr -> fail closed
     assert kalyx_supported(mod) is not None
 
 
@@ -264,3 +314,48 @@ def test_kalyx_supported_rejects_memory_designs():
                                           data_type="memory(bits<8>, 4)"))
     mod.rule_ops[0].actions = ["(mem_write mem 0 (read count))"]
     assert kalyx_supported(mod) is not None
+
+
+def test_low_level_mul_and_ite_render():
+    from isir.lowering.isir_to_kalyx import _low_expr
+    regs, inputs = {"r"}, {"a"}
+    widths = {"r": 8, "a": 8}
+    mul = _low_expr(["mul", ["read", "a"], 3], regs, inputs, widths)
+    assert 'KBinop "add"' in mul and 'KBinop "lsl"' in mul
+    ite = _low_expr(["ite", ["eq", ["read", "a"], 0], 1, 2], regs, inputs, widths)
+    assert 'KSext 1' in ite and 'KBinop "or"' in ite
+
+
+def test_compile_kalyx_input_mul_ite_end_to_end(tmp_path):
+    import pytest
+    if _kalyx_binary() is None:
+        pytest.skip("kalyx binary not built")
+    from isir.dialects import isir
+    from isir.cli.compile import _compile_kalyx
+    mod = isir.SpecModule(name="inops")
+    mod.inputs.append(isir.Interface(name="a", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write r (ite (eq (read a) 0) (mul (read a) 3) (add (read a) 1)))"]))
+    res = _compile_kalyx(mod, tmp_path, None)
+    assert res[0].success, res[0].error_message
+    assert (tmp_path / "inops.futil").exists()
+
+
+def test_kalyx_testbench_drives_inputs():
+    from isir.dialects import isir
+    from isir.lowering.rtl_differential import _generate_kalyx_testbench
+    mod = isir.SpecModule(name="incheck")
+    mod.clocks = [{"name": "clk", "edge": "posedge", "period": None}]
+    mod.resets = [{"name": "rst", "polarity": "active_high", "async": False, "affects": "all"}]
+    mod.inputs.append(isir.Interface(name="ra", direction="input", data_type="bits<32>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<32>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="t", condition="true",
+                                        actions=["(write r (read ra))"]))
+    tb = _generate_kalyx_testbench(mod, "incheck", "incheck_kalyx", 4, 0)
+    assert "reg [31:0] ra = 0;" in tb
+    assert ".ra(ra)" in tb
+    assert "ra = 32'd" in tb

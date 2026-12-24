@@ -75,10 +75,134 @@ def _dsl(expr, regs, widths) -> str:
     raise ValueError(f"unsupported op for kalyx: {op}")
 
 
+_BINOP_MAP = {
+    "add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor",
+    "eq": "eq", "neq": "neq", "lt": "lt", "le": "le", "lte": "le",
+    "gt": "gt", "ge": "ge", "gte": "ge",
+    "shl": "lsl", "lshift": "lsl", "shr": "lsr", "rshift": "lsr",
+    "ashr": "asr",
+}
+
+
+def _inputs(spec_module):
+    return [(getattr(i, "name", "in"), _bits_of(getattr(i, "data_type", "")))
+            for i in getattr(spec_module, "inputs", []) or []
+            if getattr(i, "direction", "input") == "input"]
+
+
+def _inputs_cons(inputs) -> str:
+    """`(cons ("ra" 32) (cons ("rb" 8) nil))` for the k_inputs field."""
+    out = "nil"
+    for name, width in reversed(inputs):
+        out = f'(cons ("{name}", {width}) {out})'
+    return out
+
+
+def _low_width(expr, widths) -> int:
+    """Best-effort width of an ISIR expression (for mul/ite lowering)."""
+    if isinstance(expr, bool):
+        return 1
+    if isinstance(expr, int):
+        return max(1, expr.bit_length())
+    if isinstance(expr, str):
+        e = parse_sexpr(expr)
+        if isinstance(e, str):
+            return widths.get(e, 1)
+        expr = e
+    op, args = expr[0], expr[1:]
+    if op == "read" and args:
+        return widths.get(args[0], 1)
+    if op == "const":
+        return max(1, int(args[0]).bit_length())
+    if op in ("eq", "neq", "lt", "le", "lte", "gt", "ge", "gte"):
+        return 1
+    if op in ("add", "sub", "and", "or", "xor", "shl", "shr",
+              "lshift", "rshift", "ashr", "mul"):
+        return max(_low_width(args[0], widths), _low_width(args[1], widths))
+    if op == "ite":
+        return max(_low_width(args[1], widths), _low_width(args[2], widths))
+    return 1
+
+
+def _mul_shift_add(a, b, n) -> str:
+    """Inline `mul_shift_add a b n` (bit-serial shift-and-add)."""
+    out = "KConst 0"
+    for i in range(n):
+        term = (f'KBinop "and" (KBinop "lsl" ({a}) (KConst {i})) '
+                f'(KBinop "sub" (KConst 0) (KBinop "lsr" ({b}) (KConst {i})))')
+        out = f'KBinop "add" ({out}) ({term})'
+    return out
+
+
+def _low_expr(expr, regs, inputs, widths) -> str:
+    """Render an ISIR action-expression as a low-level Kalyx k_expr."""
+    if isinstance(expr, bool):
+        return "KConst 1" if expr else "KConst 0"
+    if isinstance(expr, int):
+        return f"KConst {expr}"
+    if isinstance(expr, str):
+        expr = parse_sexpr(expr)
+        if isinstance(expr, str):
+            if expr in regs:
+                return f'KRead "{expr}"'
+            if expr in inputs:
+                return f'KInput "{expr}"'
+            raise ValueError(f"unknown symbol for kalyx: {expr}")
+    op, args = expr[0], expr[1:]
+    if op == "read" and args:
+        name = args[0]
+        if name in regs:
+            return f'KRead "{name}"'
+        if name in inputs:
+            return f'KInput "{name}"'
+        raise ValueError(f"unknown read target for kalyx: {name}")
+    if op == "const":
+        return f"KConst {int(args[0])}"
+    if op in _BINOP_MAP:
+        return (f'KBinop "{_BINOP_MAP[op]}" '
+                f'({_low_expr(args[0], regs, inputs, widths)}) '
+                f'({_low_expr(args[1], regs, inputs, widths)})')
+    if op == "mul":
+        a = _low_expr(args[0], regs, inputs, widths)
+        b = _low_expr(args[1], regs, inputs, widths)
+        w = max(_low_width(args[0], widths), _low_width(args[1], widths))
+        return _mul_shift_add(a, b, w)
+    if op == "ite":
+        c = _low_expr(args[0], regs, inputs, widths)
+        t = _low_expr(args[1], regs, inputs, widths)
+        f = _low_expr(args[2], regs, inputs, widths)
+        # Replicate the 1-bit condition to the full width via sign-extension,
+        # then select: (t & mask) | (f & ~mask).
+        mask = f'KSext 1 ({c})'
+        return (f'KBinop "or" (KBinop "and" ({t}) ({mask})) '
+                f'(KBinop "and" ({f}) (KUnop "not" ({mask})))')
+    raise ValueError(f"unsupported op for kalyx (low-level): {op}")
+
+
+def _low_action(action, regs, inputs, widths) -> str:
+    import re
+    m = re.match(r"\(write\s+(\w+)\s+(.+)\)\s*$", action.strip())
+    if not m:
+        raise ValueError(f"non-write action {action!r}")
+    reg, expr = m.group(1), m.group(2)
+    return f'KWrite "{reg}" ({_low_expr(parse_sexpr(expr), regs, inputs, widths)})'
+
+
+def _low_rule(rule, regs, inputs, widths) -> str:
+    """A single-rule low-level k_body (KWrite/KSeq under an optional KIf)."""
+    acts = [_low_action(a, regs, inputs, widths)
+            for a in getattr(rule, "actions", []) or []]
+    body = "KSkip"
+    for a in acts:
+        body = a if body == "KSkip" else f"KSeq ({body}) ({a})"
+    cond = getattr(rule, "condition", None)
+    if cond and cond != "true":
+        return f"KIf ({_low_expr(parse_sexpr(cond), regs, inputs, widths)}) ({body}) KSkip"
+    return body
+
+
 def kalyx_supported(spec_module) -> Optional[str]:
     """None when the design fits kalyx's subset, else the rejection reason."""
-    if getattr(spec_module, "inputs", None):
-        return "kalyx k_design has no inputs (input-bearing designs unsupported)"
     # Kalyx's Calyx emission has no initial-value term (k_init is only in the
     # Coq semantics), so the compiled RTL starts at zero.  Fail closed on a
     # declared non-zero initial value instead of emitting a divergent design.
@@ -97,18 +221,27 @@ def kalyx_supported(spec_module) -> Optional[str]:
         return "kalyx k_design has a single k_action body (exactly one rule per design)"
     regs = _reg_names(spec_module)
     widths = _widths(spec_module)
+    inputs = {n for n, _ in _inputs(spec_module)}
+    all_widths = dict(widths)
+    all_widths.update({n: w for n, w in _inputs(spec_module)})
     for rule in getattr(spec_module, "rule_ops", []) or []:
         cond = getattr(rule, "condition", None)
         if cond and cond != "true":
             try:
-                _dsl(parse_sexpr(cond), regs, widths)
+                if inputs:
+                    _low_expr(parse_sexpr(cond), regs, inputs, all_widths)
+                else:
+                    _dsl(parse_sexpr(cond), regs, widths)
             except ValueError as e:
                 return str(e)
             except Exception:
                 return f"cannot parse condition {cond!r}"
         for action in getattr(rule, "actions", []) or []:
             try:
-                _dsl(_write_value(action), regs, widths)
+                if inputs:
+                    _low_action(action, regs, inputs, all_widths)
+                else:
+                    _dsl(_write_value(action), regs, widths)
             except ValueError as e:
                 return str(e)
             except Exception:
@@ -153,6 +286,9 @@ def generate(spec_module) -> str:
     name = getattr(spec_module, "name", "isir_design")
     regs = sorted(_reg_names(spec_module))
     widths = _widths(spec_module)
+    inputs = _inputs(spec_module)
+    if inputs:
+        return _generate_low_level(spec_module, name, regs, widths, inputs)
     sname = lambda n: _sname(n)  # noqa: E731
     lines = [
         f"(* Kalyx | Design generated from ISIR '{name}' by InterScope. *)",
@@ -187,12 +323,34 @@ def generate(spec_module) -> str:
         f"  match r with {' | '.join(f'{sname(n)} => "{n}"' for n in regs)} end.",
         "",
         f"Definition {name} : k_design :=",
-        f"  {{| k_name := \"{name}\"; k_width := {max(widths.values()) or 1}; "
+        f"  {{| k_name := \"{name}\"; k_inputs := nil; k_width := {max(widths.values()) or 1}; "
         f"k_regs := {_regs_cons(regs)}; k_init := (fun _ => 0);",
         f"     k_body := desugar_action {name}_Rf empty_Sigma {name}_reg_name ({name}_rules W{_sname(_rule_names(spec_module)[0])}) |}}." if _rule_names(spec_module) else
         f"     k_body := desugar_action {name}_Rf empty_Sigma {name}_reg_name (tc_rules {name}_Rf empty_Sigma (fun _ => skip)) |}}.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _generate_low_level(spec_module, name, regs, widths, inputs) -> str:
+    """The low-level k_design for an input-bearing design (KInput path)."""
+    rule = getattr(spec_module, "rule_ops", [])[0]
+    input_names = {n for n, _ in inputs}
+    all_widths = dict(widths)
+    all_widths.update({n: w for n, w in inputs})
+    body = _low_rule(rule, regs, input_names, all_widths)
+    k_width = max(list(widths.values()) + [w for _, w in inputs]) or 1
+    return "\n".join([
+        f"(* Kalyx | Design generated from ISIR '{name}' by InterScope. *)",
+        "From Coq Require Import Strings.String Lists.List.",
+        "From Kalyx Require Import KalyxCore KalyxSource.",
+        "Open Scope string_scope.",
+        "",
+        f"Definition {name} : k_design :=",
+        f"  {{| k_name := \"{name}\"; k_inputs := {_inputs_cons(inputs)}; "
+        f"k_width := {k_width}; k_regs := {_regs_cons(regs)}; "
+        f"k_init := (fun _ => 0);",
+        f"     k_body := {body} |}}.",
+    ]) + "\n"
 
 
 def _rule_names(spec_module):

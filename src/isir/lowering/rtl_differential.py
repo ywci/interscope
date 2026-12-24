@@ -319,25 +319,34 @@ def _generate_kalyx_testbench(spec: SpecModule, short_module: str,
                               kalyx_module: str, cycles: int, seed: int) -> str:
     """Short path (direct RTL) vs the Calyx-compiled kalyx path, lockstep.
 
-    Only valid for kalyx's subset (no inputs).  The Calyx component runs with
-    ``go`` tied high; both sides update on the same clock edge, so the states
-    compare in the same cycle.  Reset is deasserted at a negedge to avoid the
-    posedge sampling race between the two RTL styles.
+    The Calyx component runs with ``go`` tied high; both sides update on the
+    same clock edge, so the states compare in the same cycle.  Reset is
+    deasserted at a negedge to avoid the posedge sampling race between the two
+    RTL styles.  Input ports are driven identically on both sides with random
+    stimulus each cycle.
     """
+    rng = random.Random(seed)
     clk = spec.clocks[0]["name"] if spec.clocks else "clk"
     rst = spec.resets[0] if spec.resets else None
     short_rst = rst["name"] if rst else "rst"
     short_active_high = (rst or {}).get("polarity", "active_high") == "active_high"
     states = [s.state_name for s in spec.state_ops if s.kind != "memory"]
+    inputs = spec.inputs
+
+    short_ports = "".join(f", .{_esc(i.name)}({_drv(i.name)})" for i in inputs)
+    kalyx_ports = "".join(f", .{_esc(i.name)}({_drv(i.name)})" for i in inputs)
 
     lines = ["module tb;"]
     lines.append(f"  reg {clk} = 0;")
     lines.append("  reg reset_active = 1;")
     lines.append(f"  wire short_rst = {'reset_active' if short_active_high else '~reset_active'};")
     lines.append("  wire kalyx_done;")
+    for i in inputs:
+        w = _width_of(i.data_type)
+        lines.append(f"  reg [{w - 1}:0] {_drv(i.name)} = 0;" if w > 1 else f"  reg {_drv(i.name)} = 0;")
     lines.append("  always #5 clk = ~clk;")
-    lines.append(f"  {short_module} short_path(.{clk}({clk}), .{short_rst}(short_rst));")
-    lines.append(f"  {kalyx_module} kalyx_path(.go(1'b1), .clk(clk), .reset(reset_active), .done(kalyx_done));")
+    lines.append(f"  {short_module} short_path(.{clk}({clk}), .{short_rst}(short_rst){short_ports});")
+    lines.append(f"  {kalyx_module} kalyx_path(.go(1'b1), .clk(clk), .reset(reset_active), .done(kalyx_done){kalyx_ports});")
     lines.append("  integer cyc;")
     lines.append("  initial begin")
     lines.append("    reset_active = 1;")
@@ -345,6 +354,10 @@ def _generate_kalyx_testbench(spec: SpecModule, short_module: str,
     lines.append("    @(negedge clk);")
     lines.append("    reset_active = 0;")
     lines.append("    for (cyc = 0; cyc < CYCLES; cyc = cyc + 1) begin")
+    for i in inputs:
+        w = _width_of(i.data_type)
+        val = rng.getrandbits(w)
+        lines.append(f"      {_drv(i.name)} = {w}'d{val};")
     lines.append("      @(posedge clk);")
     lines.append("      @(negedge clk);")
     for st in states:
