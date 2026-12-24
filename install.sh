@@ -1019,8 +1019,7 @@ install_ric3() {
     fi
 
     log_info "Installing rIC3 (default mc_prover) under third_party/ ..."
-    # Pinned versions (see IC3-BACKENDS.md): rIC3 1.5.2 requires nightly APIs
-    # (logicrs Try::Residual / Step); we build it with nightly-2025-12-01.
+
     local RIC3_VERSION="1.5.2"
     local RIC3_NIGHTLY="nightly-2025-12-01"
     local RIC3_INSTALLED=false

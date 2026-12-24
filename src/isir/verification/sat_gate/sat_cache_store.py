@@ -17,6 +17,24 @@ try:
 except Exception:  # pragma: no cover
     _ROOT = Path.cwd()
 _CACHE_DIR = _ROOT / "build" / "sat_cache"
+_MAX_CACHE_FILES = 512
+
+
+def _evict_if_needed() -> None:
+    """Evict the oldest cache files when the directory exceeds the cap."""
+    try:
+        if not _CACHE_DIR.is_dir():
+            return
+        files = sorted(_CACHE_DIR.iterdir(),
+                       key=lambda p: p.stat().st_mtime)
+        excess = len(files) - _MAX_CACHE_FILES
+        for p in files[:excess] if excess > 0 else []:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def fragment_key(transitions: Dict[str, str], widths: Dict[str, int],
@@ -43,5 +61,39 @@ def save_fragment(key: str, data: Dict) -> None:
         with open(tmp, "wb") as f:
             pickle.dump(data, f)
         tmp.replace(_CACHE_DIR / f"{key}.pickle")
+        _evict_if_needed()
+    except Exception:
+        pass
+
+
+def cert_key(inv_str: str, init, transitions, widths) -> str:
+    """Content hash of the T3 certification inputs (invariant + the ISIR-level
+    init/transitions/widths that the base+step CNF and the dual-encoder are
+    pure functions of)."""
+    payload = json.dumps(
+        {"inv": inv_str, "init": sorted(init.items()),
+         "t": sorted(transitions.items()), "w": sorted(widths.items())},
+        sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def load_cert(key: str) -> Optional[bool]:
+    """Return the cached T3 ``certified`` bool, or None on a miss."""
+    path = _CACHE_DIR / f"cert_{key}.json"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f).get("certified")
+    except Exception:
+        return None
+
+
+def save_cert(key: str, certified: bool) -> None:
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _CACHE_DIR / f"cert_{key}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"certified": certified}, f)
+        tmp.replace(_CACHE_DIR / f"cert_{key}.json")
+        _evict_if_needed()
     except Exception:
         pass

@@ -1,4 +1,5 @@
 # tests/unit/test_ic3_backend.py
+#
 # IC3 backend selection: abc_pdr (sby) vs rIC3 (AIGER).
 
 from isir.verification.model_checker import (
@@ -53,8 +54,6 @@ def test_write_ic3_aiger_from_tiny_rtl(tmp_path):
     assert err is None and aig.exists()
     assert aig.read_text(errors="ignore").startswith("aig ")
 
-
-# --- unified mc_prover selection ---
 
 def test_mc_provers_declared():
     from isir.verification.model_checker import MC_PROVERS, resolve_mc_prover

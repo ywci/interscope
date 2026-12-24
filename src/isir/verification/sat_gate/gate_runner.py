@@ -254,9 +254,18 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
             # P0.1: T3 — the CNF (which the bit-blast builds alongside the AIG)
             # encodes the same formula, so its independent DRAT refutations plus
             # the word-level SMT dual-encoder agreement certify the AIG verdict.
-            certified = (_t3_certified(base.cnf) and _t3_certified(step.cnf)
-                         and _dual_encoder_agrees(inv, init, transitions,
-                                                  widths))
+            # Reuse a previously-checked certificate for the same content.
+            _cert_key = sat_cache_store.cert_key(inv_str, init, transitions,
+                                                 widths)
+            cached = sat_cache_store.load_cert(_cert_key)
+            if cached is not None:
+                certified = cached
+                metrics.cert_reuse_count += 1
+            else:
+                certified = (_t3_certified(base.cnf) and _t3_certified(step.cnf)
+                             and _dual_encoder_agrees(inv, init, transitions,
+                                                      widths))
+                sat_cache_store.save_cert(_cert_key, certified)
             if not certified:
                 action = EvidenceAction.FORWARD
         elif action is EvidenceAction.REPORT_CEX:

@@ -46,6 +46,9 @@ def test_fifo_memory_inductive_pair():
 def test_t3_certificate_required_for_prove_step(monkeypatch):
     import isir.verification.sat_gate.gate_runner as gr
     monkeypatch.setattr(gr, "_t3_certified", lambda cnf: False)
+    # force a cold certification cache so the mock is exercised, not a stale hit
+    monkeypatch.setattr(gr.sat_cache_store, "load_cert", lambda key: None)
+    monkeypatch.setattr(gr.sat_cache_store, "save_cert", lambda key, c: None)
     rows, _ = gr.run_gate(_load("counter"))
     cb = [r for r in rows if r.property == "counter_bound"][0]
     assert cb.evidence_action is EvidenceAction.FORWARD
@@ -55,6 +58,8 @@ def test_t3_certificate_required_for_prove_step(monkeypatch):
 def test_dual_encoder_required_for_prove_step(monkeypatch):
     import isir.verification.sat_gate.gate_runner as gr
     monkeypatch.setattr(gr, "_dual_encoder_agrees", lambda *a, **k: False)
+    monkeypatch.setattr(gr.sat_cache_store, "load_cert", lambda key: None)
+    monkeypatch.setattr(gr.sat_cache_store, "save_cert", lambda key, c: None)
     rows, _ = gr.run_gate(_load("counter"))
     cb = [r for r in rows if r.property == "counter_bound"][0]
     assert cb.evidence_action is EvidenceAction.FORWARD
@@ -237,3 +242,16 @@ def test_gate_metrics_resolution_rate():
     assert metrics.resolution_rate() == 1.0
     assert metrics.cex_base_count == 0
     assert metrics.cex_cti_count == 1
+
+
+def test_t3_certification_is_cached_and_reused():
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    from isir.verification.sat_gate.gate_runner import run_gate
+    m = convert_ast_to_isir_module(parse_isir("examples/counter/counter.isir").module)
+    rows1, _ = run_gate(m)
+    rows2, metrics2 = run_gate(m)
+    # a second run on the same design reuses the checked T3 certificate, and
+    # the reused verdicts agree with the freshly-certified ones.
+    assert metrics2.cert_reuse_count >= 1
+    assert [r.certified for r in rows1] == [r.certified for r in rows2]
