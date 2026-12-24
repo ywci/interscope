@@ -17,6 +17,7 @@ class GateMetrics:
     hard_actions: Dict[str, int] = field(default_factory=dict)
     cex_base_count: int = 0      # base-entail counterexamples (REPORT_CEX)
     cex_cti_count: int = 0       # reachable-CTI counterexamples (REPORT_CEX)
+    cti_reuse_count: int = 0     # CTI-probe results reused from the on-disk cache
     park_count: int = 0
     resurrect_count: int = 0
     resurrect_lost: int = 0

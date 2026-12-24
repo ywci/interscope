@@ -97,3 +97,36 @@ def save_cert(key: str, certified: bool) -> None:
         _evict_if_needed()
     except Exception:
         pass
+
+
+def cti_key(inv_str: str, init, transitions, widths, cti_probe_k: int) -> str:
+    """Content hash of the CTI-probe inputs (invariant + ISIR-level + bound)."""
+    payload = json.dumps(
+        {"inv": inv_str, "init": sorted(init.items()),
+         "t": sorted(transitions.items()), "w": sorted(widths.items()),
+         "k": cti_probe_k},
+        sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def load_cti(key: str):
+    """Return the cached ``(reachable, replay)`` tuple, or None on a miss."""
+    path = _CACHE_DIR / f"cti_{key}.json"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return (d.get("reachable"), bool(d.get("replay", False)))
+    except Exception:
+        return None
+
+
+def save_cti(key: str, reachable, replay: bool) -> None:
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _CACHE_DIR / f"cti_{key}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"reachable": reachable, "replay": replay}, f)
+        tmp.replace(_CACHE_DIR / f"cti_{key}.json")
+        _evict_if_needed()
+    except Exception:
+        pass

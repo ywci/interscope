@@ -283,10 +283,19 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
             # counterexample (REPORT_CEX, terminate) vs a spurious CTI (FORWARD
             # for strengthening).  A reachable CTI (whose composed replay checks)
             # is a sound counterexample; otherwise we stay conservative.
+            # Reuse a previously-computed probe result for the same content.
             try:
-                from isir.verification.sat_gate.cti_probe import resolve_cti
-                _reachable, _replay = resolve_cti(init, transitions, widths, inv,
-                                                  cti_probe_k=2)
+                _cti_key = sat_cache_store.cti_key(inv_str, init, transitions,
+                                                   widths, cti_probe_k=2)
+                cached_cti = sat_cache_store.load_cti(_cti_key)
+                if cached_cti is not None:
+                    _reachable, _replay = cached_cti
+                    metrics.cti_reuse_count += 1
+                else:
+                    from isir.verification.sat_gate.cti_probe import resolve_cti
+                    _reachable, _replay = resolve_cti(init, transitions, widths,
+                                                      inv, cti_probe_k=2)
+                    sat_cache_store.save_cti(_cti_key, _reachable, _replay)
                 if _reachable is True:
                     action = EvidenceAction.REPORT_CEX
                     cex_source = "cti"

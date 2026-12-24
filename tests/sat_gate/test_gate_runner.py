@@ -255,3 +255,16 @@ def test_t3_certification_is_cached_and_reused():
     # the reused verdicts agree with the freshly-certified ones.
     assert metrics2.cert_reuse_count >= 1
     assert [r.certified for r in rows1] == [r.certified for r in rows2]
+
+
+def test_cti_probe_is_cached_and_reused():
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    from isir.verification.sat_gate.gate_runner import run_gate
+    m = convert_ast_to_isir_module(parse_isir("examples/bpu/bpu.isir").module)
+    rows1, _ = run_gate(m)
+    rows2, metrics2 = run_gate(m)
+    assert metrics2.cti_reuse_count >= 1
+    a1 = [r.evidence_action.value if r.evidence_action else None for r in rows1]
+    a2 = [r.evidence_action.value if r.evidence_action else None for r in rows2]
+    assert a1 == a2
