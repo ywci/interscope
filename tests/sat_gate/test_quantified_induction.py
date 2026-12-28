@@ -243,3 +243,19 @@ def test_held_dirty_line_is_reserved_via_iweak(tmp_path):
         ["chk_h", "chk_i", "chk_j", "chk_h2"], ["chk_h", "chk_i"],
         {"chk_h2": 5})
     assert (base, step) == ("unsat", "unsat")
+
+
+def test_reserved_implies_holder_exists_auto_strengthening(tmp_path):
+    """prove_spec_property: auto check-input detection + default strengthening."""
+    from isir.verification.sat_gate.quantified_induction import prove_spec_property
+    spec = _load(tmp_path)
+    base, step = prove_spec_property(spec, "reserved_implies_holder_exists")
+    assert (base, step) == ("unsat", "unsat")
+
+
+def test_held_dirty_line_is_reserved_auto(tmp_path):
+    """prove_spec_property closes held_dirty via auto-generated ownership lemmas."""
+    from isir.verification.sat_gate.quantified_induction import prove_spec_property
+    spec = _load(tmp_path)
+    base, step = prove_spec_property(spec, "held_dirty_line_is_reserved")
+    assert (base, step) == ("unsat", "unsat")

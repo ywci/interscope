@@ -6,8 +6,7 @@
 # treats a property's "check inputs" (inputs that appear in the property but not
 # the transition) as a *shared* free variable between pre- and post-state.  That
 # check is sound but INCOMPLETE: for ``∀ chk. P(chk)`` it can return SAT
-# ("non-inductive") when the property is actually inductive under the correct
-# ``∀`` semantics (docs notes 376-380).
+# ("non-inductive") when the property is actually inductive under the correct ``∀`` semantics.
 #
 # The correct step is
 #
@@ -159,3 +158,68 @@ def prove_inductive(spec, prop_expr, strengthening: Sequence,
     step = check_quantified_step(spec, prop_expr, strengthening,
                                  check_inputs, prop_check_inputs, extra_widths)
     return base, step
+
+
+def _inputs_in(terms, widths) -> "set[str]":
+    """Input names referenced (as whole tokens) in the given S-expression terms."""
+    used: set = set()
+    for t in terms:
+        s = t if isinstance(t, str) else " ".join(map(str, t))
+        for n in widths:
+            if re.search(rf"\b{re.escape(n)}\b", s):
+                used.add(n)
+    return used
+
+
+def prove_spec_property(spec, prop_name, strengthening_names=None,
+                        extra_widths=None):
+    """Prove a check-input `always` property via quantified forall-induction.
+
+    Auto-identifies the property's check inputs (inputs used by the property or
+    its strengthening but not by the transition), collects the strengthening
+    (by default every *other* `always` property), and runs :func:`prove_inductive`.
+    Returns ``(base, step)`` or ``None`` when the property has no check inputs.
+    """
+    from isir.verification.sat_gate.isir_bridge import (
+        always_operand, memories_of, memory_transitions_of, transitions_of,
+        widths_of,
+    )
+    from isir.verification.sat_gate.function_inliner import functions_of, inline_functions
+
+    inv = always_operand(spec, prop_name)
+    if inv is None:
+        return None
+    f = functions_of(spec)
+    widths = widths_of(spec)
+    memories = memories_of(spec)
+    tr = {k: inline_functions(v, f) for k, v in transitions_of(spec).items()}
+    mt = {k: inline_functions(v, f) for k, v in memory_transitions_of(spec).items()}
+    inv = inline_functions(inv, f)
+
+    if strengthening_names is None:
+        strengthening_names = [
+            p.prop_name for p in getattr(spec, "property_ops", []) or []
+            if p.prop_name != prop_name and always_operand(spec, p.prop_name) is not None
+        ]
+    strengthening = [inline_functions(always_operand(spec, n), f)
+                     for n in strengthening_names]
+
+    # Ownership candidates: drop-conjunct weakenings (e.g. IWEAK) plus the
+    # exists-dual (V1), generated from the property itself.
+    from isir.verification.sat_gate.template_candidates import (
+        ownership_exists_dual_candidates, strengthening_candidates,
+    )
+    for _c in (strengthening_candidates(inv, memories)
+               + ownership_exists_dual_candidates(inv, memories, widths)):
+        strengthening.append(_c)
+
+    trans_used = _inputs_in(list(tr.values()) + list(mt.values()), widths)
+    prop_used = _inputs_in([inv], widths)
+    strength_used = _inputs_in(strengthening, widths)
+
+    check_inputs = sorted((prop_used | strength_used) - trans_used)
+    prop_check_inputs = sorted(prop_used - trans_used)
+    if not prop_check_inputs:
+        return None
+    return prove_inductive(spec, inv, strengthening, check_inputs,
+                           prop_check_inputs, extra_widths)

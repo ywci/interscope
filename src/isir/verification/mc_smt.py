@@ -743,6 +743,23 @@ def run_smt_mc(spec_module, prop_name: str, input_mode: str = "free") -> Optiona
         logger.info("SMT MC: '%s' is falsified at the initial state.", prop_name)
         return {"status": "counterexample", "counterexample_trace": None,
                 "details": details, "error": "Counterexample found (SAT at init)"}
+    # IND_STEP SAT under the free-variable step can be a FALSE POSITIVE for a
+    # property whose check inputs are universally quantified: the shared-free-
+    # variable step is sound but incomplete.  Re-check with the correct
+    # forall-induction, using the spec's other always-properties as strengthening.
+    if base == "unsat" and step == "sat":
+        try:
+            from isir.verification.sat_gate.quantified_induction import (
+                prove_spec_property,
+            )
+            _qb, _qs = prove_spec_property(spec_module, prop_name)
+            if _qb == "unsat" and _qs == "unsat":
+                logger.info("SMT MC: '%s' proved via quantified ∀-induction.", prop_name)
+                return {"status": "proved", "counterexample_trace": None,
+                        "details": {"engine": "sat", "quantified": True},
+                        "error": None}
+        except Exception:  # noqa: BLE001
+            pass
     # IND_STEP SAT: a counterexample-to-induction.  Resolve it with the
     # reachability probe + composed replay; report a counterexample only when
     # both checks pass, otherwise fall back.
