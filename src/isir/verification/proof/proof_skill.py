@@ -364,6 +364,7 @@ class LLMProofSkill(ProofSkill):
                     asm.get("max_candidates_per_epoch", 64))
                 gc.houdini_positive_example_screen = bool(
                     asm.get("positive_example_screen", True))
+                gc.houdini_use_cores = bool(asm.get("use_cores", True))
                 gc.kill_switch = bool((hg.get("kill_switch") or {})
                                       .get("enabled", False))
                 gc.aig_backend_enabled = bool(

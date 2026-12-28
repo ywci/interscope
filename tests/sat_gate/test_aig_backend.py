@@ -140,7 +140,9 @@ def test_sat_via_aig_prefers_ric3():
     w = widths_of(m); t = transitions_of(m)
     inv = always_operand(m, getattr(m, "property_ops", [])[0].prop_name)
     blaster = compile_ind_step(inv, t, w)
-    assert sat_via_aig(blaster.to_aiger()) == solve_cnf(blaster.cnf).status
+    with pytest.warns(DeprecationWarning):
+        aig_status = sat_via_aig(blaster.to_aiger())
+    assert aig_status == solve_cnf(blaster.cnf).status
     if _ric3_binary():
         # rIC3 present: it must be the chosen path (not the ABC fallback)
         from isir.verification.sat_gate.aig_backend import sat_via_ric3
@@ -176,3 +178,31 @@ def test_mine_isir_invariants_translates_latch_names():
     # not count (the previous bug mapped column 0 -> count[0]).
     assert any("overflow_flag" in c for c in cands)
     assert not any("count" in c for c in cands)
+
+
+def test_sequential_aiger_latch_order_follows_state_names():
+    from isir.verification.sat_gate.aig_backend import sequential_aiger
+    from isir.verification.sat_gate import aiger as A
+
+    # lowering a first interns c (via (read c)) before its own turn.
+    t = {"a": "(not (read c))", "b": "(read a)", "c": "(read b)"}
+    w = {"a": 1, "b": 1, "c": 1}
+    aig, I, L, latch_syms = sequential_aiger(t, w, "(eq (read a) 1)")
+    assert latch_syms == [("a", 0), ("b", 0), ("c", 0)]
+
+    net = A.parse(aig)
+    nv = net["M"]
+    val = [False] * (nv + 1)
+
+    def g(l):
+        if l == 0:
+            return False
+        if l == 1:
+            return True
+        v = l >> 1
+        return (not val[v]) if (l & 1) else val[v]
+
+    for out, r0, r1 in net["ands"]:
+        val[out >> 1] = g(r0) and g(r1)
+    # all-zero initial state -> next state: a'=1, b'=0, c'=0
+    assert [g(x) for x in net["latch_next"]] == [True, False, False]

@@ -57,6 +57,7 @@ class LiveGate:
         self.config = config or GateConfig()
         self.metrics = metrics or GateMetrics()
         self.whitelist = whitelist or Whitelist()
+        self._row_cache = []
 
     def gate_obligation(self, spec_module, property_name: str,
                         houdini_candidates=None) -> ObligationDisposition:
@@ -73,8 +74,17 @@ class LiveGate:
                                          reason="whitelist-escalated")
 
         from isir.verification.sat_gate.gate_runner import run_gate
-        rows, _ = run_gate(spec_module, self.metrics, config=self.config,
-                           houdini_candidates=houdini_candidates)
+        _ck = (tuple(houdini_candidates or ()),
+               tuple(sorted(vars(self.config).items())))
+        rows = None
+        for _s, _ck0, _r in self._row_cache:
+            if _s is spec_module and _ck0 == _ck:
+                rows = _r
+                break
+        if rows is None:
+            rows, _ = run_gate(spec_module, self.metrics, config=self.config,
+                               houdini_candidates=houdini_candidates)
+            self._row_cache.append((spec_module, _ck, rows))
         for gr in rows:
             if gr.property == property_name:
                 return self._route(gr, property_name)

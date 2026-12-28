@@ -6,8 +6,22 @@
 
 import re
 from typing import Dict, List, Optional, Tuple
-
 from isir.utils.expr import parse_sexpr
+
+
+class MemShape(tuple):
+    """(elem_width, addr_width) memory shape with an optional declared depth.
+
+    Behaves like the old ``(elem_width, addr_width)`` tuple (unpack, compare,
+    hash) so existing callers keep working; ``.depth`` carries the declared
+    memory depth.  When ``depth < 2**addr_width`` (e.g. depth 19 with a 5-bit
+    address) indices >= depth are out of range.
+    """
+
+    def __new__(cls, elem_width: int, addr_width: int, depth=None):
+        obj = tuple.__new__(cls, (elem_width, addr_width))
+        obj.depth = depth
+        return obj
 
 
 def _extract_width(data_type: str) -> Optional[int]:
@@ -78,7 +92,9 @@ def transitions_of(spec_module) -> Dict[str, str]:
     expressions are substituted over the previous stage's values, so the
     merged single step matches the RTL's sequential lifecycle.
     """
-    rules = [r for r in getattr(spec_module, "rule_ops", []) or []]
+    from isir.utils.rule_order import ordered_rules
+
+    rules = list(ordered_rules(spec_module))
     ordered = _sequential_order(spec_module, rules)
     if ordered is None:
         ordered = rules
@@ -120,7 +136,7 @@ def transitions_of(spec_module) -> Dict[str, str]:
         transitions = {}
         for reg, entries in writes.items():
             expr = f"(read {reg})"
-            for cond, e in reversed(entries):
+            for cond, e in entries:
                 expr = f"(ite {cond} {e} {expr})"
             transitions[reg] = expr
     return transitions
@@ -210,21 +226,21 @@ def memories_of(spec_module) -> Dict[str, "tuple[int, int]"]:
             em = re.match(r"bits<(\d+)>", str(elem))
             elem_w = int(em.group(1)) if em else 8
             addr_w = max(1, (depth - 1).bit_length())
-            mems[getattr(s, "state_name", "")] = (elem_w, addr_w)
+            mems[getattr(s, "state_name", "")] = MemShape(elem_w, addr_w, depth)
             continue
         sibling_depth = getattr(s, "depth", None)
         if isinstance(dt, str) and sibling_depth is not None and dt.startswith("bits<"):
             em = re.match(r"bits<(\d+)>", dt)
             elem_w = int(em.group(1)) if em else 8
             addr_w = max(1, (int(sibling_depth) - 1).bit_length())
-            mems[getattr(s, "state_name", "")] = (elem_w, addr_w)
+            mems[getattr(s, "state_name", "")] = MemShape(elem_w, addr_w, int(sibling_depth))
             continue
         m = re.match(r"memory\(bits<(\d+)>,\s*(\d+)\)", dt)
         if m:
             elem_w = int(m.group(1))
             depth = int(m.group(2))
             addr_w = max(1, (depth - 1).bit_length())
-            mems[getattr(s, "state_name", "")] = (elem_w, addr_w)
+            mems[getattr(s, "state_name", "")] = MemShape(elem_w, addr_w, depth)
     return mems
 
 
@@ -234,19 +250,32 @@ def memory_transitions_of(spec_module) -> Dict[str, str]:
     The ``(mem_write mem idx val)`` actions become nested
     ``(ite cond (store mem idx val) …)`` chains, first rule wins.
     """
-    writes: Dict[str, List[Tuple[str, str, str, str]]] = {}
-    for rule in getattr(spec_module, "rule_ops", []) or []:
+    # Group the writes of each rule PER MEMORY: several mem_writes of one rule
+    # to the SAME memory must all apply (action order) -> nested store chain
+    from isir.utils.rule_order import ordered_rules
+
+    per_mem: Dict[str, List[Tuple[str, List[Tuple[str, str]]]]] = {}
+    for rule in ordered_rules(spec_module):
         cond = getattr(rule, "condition", None) or "true"
+        by_mem: Dict[str, List[Tuple[str, str]]] = {}
         for action in getattr(rule, "actions", []) or []:
             m = re.match(r"\(mem_write\s+(\w+)\s+(.+?)\s+(.+)\)\s*$", action.strip())
             if m:
                 mem, idx, val = m.group(1), m.group(2), m.group(3)
-                writes.setdefault(mem, []).append((cond, idx, val, mem))
+                by_mem.setdefault(mem, []).append((idx, val))
+        for mem, ws in by_mem.items():
+            per_mem.setdefault(mem, []).append((cond, ws))
 
     out: Dict[str, str] = {}
-    for mem, entries in writes.items():
+    for mem, rules in per_mem.items():
         expr = f"(read {mem})"
-        for cond, idx, val, _ in reversed(entries):
-            expr = f"(ite {cond} (mem_write {mem} {idx} {val}) {expr})"
+        # Parallel rule composition: every enabled rule's writes apply, each
+        # rule building on the accumulated result; a later rule therefore
+        # overrides an earlier rule only on an ADDRESS CONFLICT.
+        for cond, ws in rules:
+            eff = expr
+            for idx, val in ws:
+                eff = f"(mem_write {eff} {idx} {val})"
+            expr = f"(ite {cond} {eff} {expr})"
         out[mem] = expr
     return out

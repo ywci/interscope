@@ -1,9 +1,11 @@
+# src/isir/verification/sat_gate/coi.py
+#
 # Cone-of-influence slicing for the SAT gate: properties only depend on the
 # registers in their (transitively closed) support, so the transition relation
 # can be sliced to that support.  Equal slices share compiled artefacts, which
 # turns per-property recomputation into incremental reuse.
-from typing import Dict, FrozenSet, Iterable, Set
 
+from typing import Dict, FrozenSet, Iterable, Set
 from isir.utils.expr import parse_sexpr
 
 

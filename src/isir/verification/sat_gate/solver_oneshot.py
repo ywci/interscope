@@ -3,6 +3,7 @@
 # One-shot solver: solve a compiled CNF via an external one-shot solver over
 # DIMACS. No incrementality, no learned-clause reuse.
 
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -63,16 +64,30 @@ def solve_cnf(cnf: CNF, solver: str = "z3",
     return SolverResult(status="unknown", model=None)
 
 
-def solve_cnf_with_proof(cnf: CNF) -> "tuple[SolverResult, Optional[list]]":
+# below: Cadical195 (faster); above: Cadical103.  Overridable via
+# ISIR_CADICAL195_CLAUSE_LIMIT (the gate's GateConfig.cadical195_clause_limit
+# mirrors this default).
+_C195_CLAUSE_LIMIT = int(os.environ.get("ISIR_CADICAL195_CLAUSE_LIMIT", "600000"))
+
+
+def solve_cnf_with_proof(cnf: CNF, clause_limit: Optional[int] = None) -> "tuple[SolverResult, Optional[list]]":
     """Solve ``cnf`` with the in-process CaDiCaL and return (result, DRAT proof).
 
     The proof is a list of DIMACS-style DRAT lines (strings).  Only meaningful
     for UNSAT; for SAT it is None.  Uses pysat's bundled CaDiCaL with proof
     tracing so no external drat-trim is required for the T3 check.
     """
-    from pysat.solvers import Cadical103
-
-    c = Cadical103(bootstrap_with=cnf.clauses, with_proof=True)
+    _limit = _C195_CLAUSE_LIMIT if clause_limit is None else clause_limit
+    c = None
+    if len(cnf.clauses) <= _limit:
+        try:
+            from pysat.solvers import Cadical195
+            c = Cadical195(bootstrap_with=cnf.clauses, with_proof=True)
+        except Exception:  # noqa: BLE001
+            c = None
+    if c is None:
+        from pysat.solvers import Cadical103
+        c = Cadical103(bootstrap_with=cnf.clauses, with_proof=True)
     try:
         if c.solve():
             model = {abs(l): (l > 0) for l in c.get_model()}

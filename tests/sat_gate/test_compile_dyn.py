@@ -110,3 +110,74 @@ def test_slice_out_of_bounds_raises():
         lower_term("(slice (read x) 5 0)", b, {"x": 4})   # hi=5 >= width 4
     with pytest.raises(ValueError):
         lower_term("(slice (read x) 1 3)", b, {"x": 4})   # lo > hi
+
+
+def test_lte_predicate_alias_matches_le():
+    from isir.verification.sat_gate.compile_dyn import lower_pred
+    widths = {"count": 4}
+    for a, b in ((0, 8), (8, 8), (9, 8)):
+        bl1 = BitBlaster()
+        p1 = lower_pred(f"(lte (read count) {b})", bl1, widths)
+        base1 = bl1.symbols.intern("count", 4)
+        unit = [[p1]] + [[base1 + i if (a >> i) & 1 else -(base1 + i)]
+                         for i in range(4)]
+        assert (dpll_sat(bl1.cnf.clauses + unit, vars_of(unit)) is not None) \
+            == (a <= b)
+
+
+def test_transition_term_wider_than_signal_is_resized():
+    # a 2-bit signal with a next-state term that lowers to 3 bits
+    # (the constant 4 needs 3 bits) used to trip blast_eq width mismatch.
+    from isir.verification.sat_gate.compile_dyn import compile_transitions
+    blaster, pm = compile_transitions({"a": "(add (read a) 4)"}, {"a": 2})
+    a = blaster.symbols.intern("a", 2)
+    ap = blaster.symbols.intern(pm["a"], 2)
+    # a=1 -> a' = (1+4) mod 4 = 1
+    unit = [[a + i if (1 >> i) & 1 else -(a + i)] for i in range(2)] \
+        + [[ap + i if (1 >> i) & 1 else -(ap + i)] for i in range(2)]
+    assert dpll_sat(blaster.cnf.clauses + unit, vars_of(unit)) is not None
+    # a=1 with a'=2 must be UNSAT
+    bad = [[a + i if (1 >> i) & 1 else -(a + i)] for i in range(2)] \
+        + [[ap + i if (2 >> i) & 1 else -(ap + i)] for i in range(2)]
+    assert dpll_sat(blaster.cnf.clauses + bad, vars_of(bad)) is None
+
+
+def test_mod_pow2_lowering():
+    widths = {"a": 4}
+    blaster = BitBlaster()
+    inv = lower_pred("(eq (mod (read a) 2) 0)", blaster, widths)
+    base = blaster.symbols.intern("a", 4)
+    for c in range(16):
+        unit = [[inv]] + [[base + i if (c >> i) & 1 else -(base + i)]
+                          for i in range(4)]
+        sat = dpll_sat(blaster.cnf.clauses + unit, vars_of(unit)) is not None
+        assert sat == (c % 2 == 0), c
+
+
+def test_mul_wide_lowering():
+    """mul is wide (wa + wb bits) and (mul (slice a 9 2) 4) does not wrap."""
+    from isir.verification.sat_gate.compile_dyn import lower_term
+    widths = {"a": 10}
+    blaster = BitBlaster()
+    bits = lower_term("(mul (slice (read a) 9 2) 4)", blaster, widths)
+    assert len(bits) == 11  # slice 8 bits + literal 4 (3 bits)
+    base = blaster.symbols.intern("a", 10)
+    for val in (0, 1, 5, 255):
+        a_val = val << 2
+        expected = val * 4
+        fixed = {}
+        for i in range(10):
+            fixed[base + i] = bool(a_val >> i & 1)
+        for i in range(11):
+            fixed[bits[i]] = bool(expected >> i & 1)
+        unit = [[v if f else -v] for v, f in fixed.items()]
+        assert dpll_sat(blaster.cnf.clauses + unit, vars_of(unit)) is not None
+        # wrong value (the old 8-bit-truncated result) must be UNSAT
+        wrong = expected & 0xFF if expected < 256 else (expected & 0xFF)
+        if wrong == expected:
+            continue
+        bad = dict(fixed)
+        for i in range(11):
+            bad[bits[i]] = bool(wrong >> i & 1)
+        unit2 = [[v if f else -v] for v, f in bad.items()]
+        assert dpll_sat(blaster.cnf.clauses + unit2, vars_of(unit2)) is None

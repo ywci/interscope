@@ -22,7 +22,7 @@ class AigRecorder:
         # XOR needs two auxiliary variables beyond the caller's `out`; number
         # them far above any CNF var so they never collide.
         self._extra += 1
-        return 1_000_000 + self._extra
+        return (1 << 30) + self._extra
 
     def _lit(self, v: int) -> int:
         return self.lit_of.get(v, 2 * v)

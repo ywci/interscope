@@ -9,7 +9,6 @@
 
 import re
 from typing import Dict, List, Optional
-
 from isir.verification.sat_gate.isir_bridge import initial_values, transitions_of, widths_of
 
 
@@ -324,14 +323,18 @@ def fold_and_pdr(aig_path, timeout: int = 120, abc: Optional[str] = None
 
 def mine_ic3_candidates(rtl_path, top_module, spec_module,
                         timeout: int = 120) -> List[str]:
-    """Full B7 clause-mining pipeline.
+    """DEPRECATED: RTL-level ABC PDR mining (async2sync-polluted).
 
-    Emit the AIGER without `-zinit` (real FF init values), fold the invariant
-    constraints ourselves (latch order preserved), run ABC `pdr -d`, and
-    translate the `.pla` clauses to ISIR predicates via the pre-fold latch
-    symbol table.  Clauses that reference unmapped (async2sync) latches are
-    skipped.
+    Superseded by ``aig_backend.mine_isir_invariants``, which emits the clean
+    ISIR-level sequential AIGER and mines ISIR-state lemmas directly (no
+    async2sync clocked-assert latches).  Kept only for the parsing helpers it
+    exercises; do not use for new candidate sources.
     """
+    import warnings
+    warnings.warn(
+        "mine_ic3_candidates is deprecated; use "
+        "isir.verification.sat_gate.aig_backend.mine_isir_invariants",
+        DeprecationWarning, stacklevel=2)
     import tempfile
     from pathlib import Path
     from isir.verification.model_checker import _write_ic3_aiger

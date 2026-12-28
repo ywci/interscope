@@ -84,10 +84,17 @@ def _apply_mem_transition(mem: str, expr, state, mem_state, widths):
         cond, then_e, else_e = e[1], e[2], e[3]
         if eval_expr(cond, state, memories=mem_state, widths=widths):
             if isinstance(then_e, list) and then_e and then_e[0] == "mem_write":
-                idx = eval_expr(then_e[2], state, memories=mem_state, widths=widths)
-                val = eval_expr(then_e[3], state, memories=mem_state, widths=widths)
+                # nested store chain: apply all writes, action order
+                chain = []
+                node = then_e
+                while isinstance(node, list) and node and node[0] == "mem_write":
+                    chain.append(node)
+                    node = node[1]
                 nxt = dict(mem_state.get(mem, {}))
-                nxt[idx] = val
+                for w in reversed(chain):
+                    idx = eval_expr(w[2], state, memories=mem_state, widths=widths)
+                    val = eval_expr(w[3], state, memories=mem_state, widths=widths)
+                    nxt[idx] = val
                 return nxt
             return _apply_mem_transition(mem, then_e, state, mem_state, widths)
         return _apply_mem_transition(mem, else_e, state, mem_state, widths)
@@ -186,14 +193,14 @@ def _resolve_cti_memory(init, transitions, mem_transitions, widths, memories,
             _log_cti(prop_name, status, s_state, s_prime, s_mem, s_prime_mem)
         probe = smt_encode.solve_smt_reachability_with_memory(
             init, transitions, mem_transitions, widths, memories, conj, probe_k,
-            functions=functions, assumes=assumes)
+            functions=functions, assumes=assumes, timeout=300)
         if probe == "sat":
             break
         if probe != "unsat":
             return False, False
         blocked.append((dict(s_state), dict(s_mem)))
     else:
-        return None, False
+        return False, False
 
     # Composed replay against the reference evaluator (registers + the
     # observed memory reads); any failure fails closed.
@@ -476,7 +483,7 @@ def _run_smt_transition_mc(spec_module, prop_name, operand, cond_pred, init,
         if memories:
             probe = smt_encode.solve_smt_reachability_with_memory(
                 init, transitions, mem_transitions, widths, memories, pred, 8,
-                functions=blackboxes, assumes=assumes)
+                functions=blackboxes, assumes=assumes, timeout=300)
         else:
             probe = smt_encode.solve_smt_reachability(
                 init, transitions, widths, pred, 8, functions=blackboxes, assumes=assumes)

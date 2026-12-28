@@ -387,25 +387,41 @@ This closes the loop between bounded model checking (fast but incomplete) and th
 
 ## 🚦 SAT-Gating
 
-SAT-gating is an optional bounded-SAT pre-filter that runs before the expensive LLM/prover call on inductive `always` obligations. Enable it per run with `--sat-gate` (verify) or globally with `sat_gating_enabled: true` in `conf/config.yaml`. The gate bit-blasts `BASE_ENTAIL` and `IND_STEP` queries from the ISIR model and:
+SAT-gating is a bounded-SAT pre-filter that runs before the expensive LLM/prover call on inductive `always` obligations. It is enabled by default (GO after notes 325–326); disable it with `sat_gating_enabled: false` in `conf/config.yaml`, or opt in per run with `--sat-gate` (verify). The gate bit-blasts `BASE_ENTAIL` and `IND_STEP` queries from the ISIR model and:
 
 - **short-circuits** obligations whose certified UNSAT pair proves the invariant inductive (`SAT_GATED`); soundness-critical UNSAT verdicts are certified by standalone DRAT proofs (CaDiCaL) plus dual-encoder agreement, and SAT-driven hard actions require a composed replay;
 - **parks** obligations with heuristic evidence instead of deleting them, and resurrects parked nodes when the active tier is exhausted;
 - **harvests lemma hints** from unreachable counterexamples-to-induction (CTIs) via core-driven generalization, screens them with a cheap pre-check, and routes them to the provers with provenance and usage tracking;
 - **caches** certified results, SAT queries, and hints across epochs, and always reports the coverage/firing-rate metrics pair to catch silent no-ops.
 
-On the bundled example corpus the gate short-circuits the inductive obligations it resolves. The live gate is opt-in and defaults to off; `tests/sat_gate/` exercises the machinery without an LLM:
+On the bundled example corpus the gate short-circuits the inductive obligations it resolves. `tests/sat_gate/` exercises the machinery without an LLM:
 
 **Configuration.** Enable per run with `--sat-gate` (verify) or globally in `conf/config.yaml`:
 
 ```yaml
-sat_gating_enabled: true          # master switch (default false)
+sat_gating_enabled: true          # master switch
 sat_gating:
   cex_probe: { enabled: true }    # prune a real counterexample (skip the prover)
   cti_probe: { enabled: true }    # resolve a non-inductive step via the CTI reachability probe
-  houdini: { assembler: { enabled: false } }  # opt-in Houdini strengthening
+  houdini: { assembler: { enabled: true } }   # Houdini assembler
   aig_backend: { enabled: false }            # opt-in AIG solve backend
 ```
+
+**Generic flow and tunables.** The gate path is design-agnostic: no design or
+property names are special-cased. For a memory-bearing invariant the gate walks
+a fixed ladder — small-memory CNF (memory bits ≤ `memory_cnf_max_bits`) →
+ring-buffer template candidates (≤ `ring_buffer_max_bits`) → SMT induction with
+generic strengthening candidates → symbolic-index (representative-cell)
+abstraction capped at `symbolic_index_max_terms` tracked index terms, whose
+small CNF is T3-certified. T3 proofs use CaDiCaL 1.9.5 when the CNF has
+≤ `cadical195_clause_limit` clauses (1.0.3 above; env override
+`ISIR_CADICAL195_CLAUSE_LIMIT`). These budgets are fields of `GateConfig`
+(`isir.verification.sat_gate.gate_config`).  For a design that mixes small and
+huge memories, `hierarchical_memory_cnf_enabled: true` composes the two layers:
+the small memories are bit-blasted (`memory_cnf`), the big ones symbolic-indexed. A corpus can be run in parallel with
+`scripts/gate_parallel.py --jobs N` (for externally loaded specs:
+`--external-loader --loader-path DIR` or `$ISIR_SPEC_LOADER_PATH`); keep N
+small for memory-heavy specs.
 
 **Measurements.** The gate reports its metrics on every run whenever it is enabled — there is no separate toggle; the counters are always computed and printed in the `--verify` SAT-gate log line:
 

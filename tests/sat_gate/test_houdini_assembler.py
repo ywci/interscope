@@ -233,3 +233,36 @@ def test_positive_examples_from_spec_and_screen():
     assert {"x": 0} in ex and len(ex) >= 2
     assert sanity_screen("(le (read x) 15)", ex) == "PASS"
     assert sanity_screen("(le (read x) 3)", ex) == "FAIL"
+
+
+def test_run_houdini_ic3_proves_safe_and_rejects_false():
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    from isir.verification.sat_gate.isir_bridge import (
+        transitions_of, widths_of, initial_values, always_operand)
+    from isir.verification.sat_gate.houdini_assembler import run_houdini_ic3
+
+    m = convert_ast_to_isir_module(parse_isir("examples/counter/counter.isir").module)
+    t = transitions_of(m); w = widths_of(m); i = initial_values(m)
+    inv = always_operand(m, "counter_bound")
+    cands = [inv, "(ge (read count) 0)"]
+
+    r = run_houdini_ic3(t, w, i, f"(not {inv})", cands, max_frames=8)
+    assert r["status"] == "safe", r
+    assert r["frame_count"] >= 2
+
+    r2 = run_houdini_ic3(t, w, i, "(le (read count) 3)", cands, max_frames=8)
+    assert r2["status"] == "counterexample", r2
+
+
+def test_run_houdini_ic3_does_not_prove_frame_without_init():
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    from isir.verification.sat_gate.isir_bridge import (
+        transitions_of, widths_of, initial_values, always_operand)
+    from isir.verification.sat_gate.houdini_assembler import run_houdini_ic3
+    m = convert_ast_to_isir_module(parse_isir("examples/counter/counter.isir").module)
+    t = transitions_of(m); w = widths_of(m); i = initial_values(m)
+    inv = always_operand(m, "counter_bound")
+    r = run_houdini_ic3(t, w, i, f"(not {inv})", ["(ge (read count) 1)"], max_frames=4)
+    assert r["status"] != "safe", r

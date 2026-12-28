@@ -34,3 +34,14 @@ def test_t3_drat_fails_without_assumption_units():
     F = [c for c in cnf.clauses if c != [a]]
     # the gotcha: checking against F alone (no assumption unit) must fail.
     assert verify_t3(F, [], proof) is False
+
+
+def test_drat_checker_rup_and_deletions():
+    # F = x, (¬x ∨ y), ¬y  (UNSAT).  [y] is RUP; after deleting [x] and [y]
+    # the empty clause is no longer RUP -> the check must fail.
+    from isir.verification.sat_gate.drat import check_drat
+    F = [[1], [-1, 2], [-2]]
+    assert check_drat(F, ["2 0", "0"]) is True
+    assert check_drat(F, ["2 0", "d 2 0", "0"]) is True
+    assert check_drat(F, ["2 0", "d 1 0", "d 2 0", "0"]) is False
+    assert check_drat(F, ["2 0"]) is False

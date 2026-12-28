@@ -7,6 +7,7 @@
 
 import hashlib
 import json
+import os
 import pickle
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -16,8 +17,10 @@ try:
     _ROOT = get_project_root()
 except Exception:  # pragma: no cover
     _ROOT = Path.cwd()
-_CACHE_DIR = _ROOT / "build" / "sat_cache"
-_MAX_CACHE_FILES = 512
+
+_CACHE_DIR = Path(os.environ.get("ISIR_SAT_CACHE_DIR",
+                                str(_ROOT / "build" / "sat_cache")))
+_MAX_CACHE_FILES = 4096
 
 
 def _evict_if_needed() -> None:

@@ -47,7 +47,7 @@ _HOUDINI_ALLOWED_KEYS = {
     "assembler": {
         "enabled", "target_entailment_required", "positive_example_screen",
         "max_candidates_per_epoch", "max_rounds", "solver_call_budget",
-        "trigger_on", "mode", "experiment_ack",
+        "trigger_on", "mode", "experiment_ack", "use_cores",
     },
     "relative_induction": {
         "enabled", "memory_designs", "max_slices", "max_slices_per_obligation",

@@ -863,16 +863,32 @@ def test_transition_memory_property_proves():
 
 
 def test_transition_property_base_requires_rule_condition():
-    """The scoped rule's condition belongs in the transition BASE query:
-    without it, fifo.write_increments was falsely falsified at init by a
-    transition of another (unconditional) rule."""
+    import tempfile
+    from pathlib import Path
+    from isir.parser.parser import parse_isir
+    from isir.lowering.ast_to_isir import convert_ast_to_isir_module
+    txt = Path("examples/fifo/fifo.isir").read_text()
+    old = "condition: (and read_en (gt (read count) 0))"
+    assert old in txt
+    txt = txt.replace(old, "condition: (and read_en (not write_en) (gt (read count) 0))", 1)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "fifo_noconflict.isir"
+        p.write_text(txt)
+        spec = convert_ast_to_isir_module(parse_isir(p).module)
+    res = run_smt_mc(spec, "write_increments")
+    assert res is not None and res["status"] == "proved", res
+
+
+def test_fifo_write_increments_falsified_by_later_rule_wins():
     from pathlib import Path
     from isir.parser.parser import parse_isir
     from isir.lowering.ast_to_isir import convert_ast_to_isir_module
     spec = convert_ast_to_isir_module(
         parse_isir(Path("examples/fifo/fifo.isir")).module)
     res = run_smt_mc(spec, "write_increments")
-    assert res is not None and res["status"] == "proved", res
+    # the transition CTI is not resolved to a full counterexample (the
+    # reachability probe falls back), but it must no longer be proved.
+    assert res is None or res["status"] != "proved", res
 
 
 def test_pred_accepts_primed_bool_and_nary_and_or():

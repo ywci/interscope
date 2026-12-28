@@ -6,10 +6,10 @@ from isir.utils.config_loader import (
 )
 
 
-def test_houdini_defaults_are_off():
+def test_houdini_defaults_after_go():
     cfg = _apply_houdini_defaults({})
     h = cfg["sat_gating"]["houdini"]
-    assert h["assembler"]["enabled"] is False
+    assert h["assembler"]["enabled"] is True
     assert h["relative_induction"]["enabled"] is False
     assert h["kill_switch"]["enabled"] is False
     assert h["assembler"]["mode"] == "property_directed"
@@ -64,7 +64,8 @@ def test_validate_houdini_conflicts():
     assert any("master switch" in e for e in _check_houdini_config(cfg))
 
     assert any("relative_induction" in e for e in _check_houdini_config(
-        _houdini(relative_induction={"enabled": True})))
+        _houdini(assembler={"enabled": False},
+                 relative_induction={"enabled": True})))
     assert any("experiment_ack" in e for e in _check_houdini_config(
         _houdini(assembler={"enabled": True, "target_entailment_required": False})))
     assert any("positive_example_screen" in e for e in _check_houdini_config(
@@ -89,7 +90,7 @@ def test_houdini_config_hash_and_resolved_flag_lines():
     c1 = _apply_houdini_defaults({})
     c2 = _apply_houdini_defaults({})
     assert houdini_config_hash(c1) == houdini_config_hash(c2)
-    c2["sat_gating"]["houdini"]["assembler"]["enabled"] = True
+    c2["sat_gating"]["houdini"]["assembler"]["enabled"] = False
     assert houdini_config_hash(c1) != houdini_config_hash(c2)
     lines = format_houdini_config(c1)
     assert any(l.startswith("houdini.assembler.enabled=") for l in lines)

@@ -65,3 +65,23 @@ def test_report_cex_routes_to_cex_found():
                     evidence_action=EvidenceAction.REPORT_CEX)
     d = gate._route(gr, "p")
     assert d.action is ObligationAction.CEX_FOUND
+
+
+def test_live_gate_caches_rows_across_obligations(monkeypatch):
+    import isir.verification.sat_gate.gate_runner as gr
+
+    calls = []
+    real = gr.run_gate
+
+    def cap(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(gr, "run_gate", cap)
+    gate = LiveGate()
+    spec = _spec()
+    d1 = gate.gate_obligation(spec, "counter_bound")
+    d2 = gate.gate_obligation(spec, "counter_bound")
+    assert d1.action is ObligationAction.SAT_GATED
+    assert d2.action is ObligationAction.SAT_GATED
+    assert len(calls) == 1

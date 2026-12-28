@@ -75,9 +75,10 @@ def _validate_config(config: Dict[str, Any]) -> None:
 
 _HOUDINI_DEFAULTS = {
     "assembler": {
-        "enabled": False,
+        "enabled": True,
         "target_entailment_required": True,
         "positive_example_screen": True,
+        "use_cores": True,
         "max_candidates_per_epoch": 64,
         "max_rounds": 16,
         "solver_call_budget": 200,
@@ -101,7 +102,9 @@ _HOUDINI_DEFAULTS = {
 }
 
 # AIG-based sat-gating (top-level sat_gating.aig_backend.enabled): route the
-# gate through an And-Inverter Graph + ABC instead of CNF/SMT.
+# gate through an And-Inverter Graph + ABC instead of CNF/SMT.  DEPRECATED:
+# performance-negative (~1.07x slower); the clean-AIGER value is served by
+# sequential_aiger/mine_isir_invariants.
 _AIG_BACKEND_DEFAULTS = {"enabled": False}
 
 # REPORT_CEX pruning master switch (sat_gating.cex_probe.enabled): base-entail
@@ -454,7 +457,7 @@ def load_config(
 
     config = _substitute_env_vars(raw_config)
 
-    config.setdefault("sat_gating_enabled", False)
+    config.setdefault("sat_gating_enabled", True)
 
     config.setdefault("llm", {})
     config["llm"].setdefault("temperature", 0.2)

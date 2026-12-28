@@ -94,7 +94,7 @@ interscope/
 │       │       ├── perf_traversal.py  # Core beam‑search engine with Pareto pruning and reflective feedback
 │       │       ├── error_history.py   # Dedicated PERF error‑history tracker for failure deduplication
 │       │       └── perf_diagnostics.py # Human‑readable PERF failure diagnostics generation
-│       │   ├── sat_gate/              # SAT‑gating: ITP‑driven bounded‑SAT pre‑filter (see §SAT‑gating)
+│       │   ├── sat_gate/              # SAT‑gating: ITP‑driven bounded‑SAT pre‑filter
 │       │   │   ├── policy.py          # objective‑free evidence_action + disposition matrix
 │       │   │   ├── certificate.py     # T3 + REPLAY certification (DRAT + composed replay)
 │       │   │   ├── replay.py          # reference‑semantics replay + composed replay

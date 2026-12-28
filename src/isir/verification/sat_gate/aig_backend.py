@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import List, Optional
-
 from isir.verification.sat_gate import aiger
 
 
@@ -130,7 +129,9 @@ def sat_via_ric3(aig_bytes: bytes, timeout: int = 120) -> str:
 
 
 def sat_via_aig(aig_bytes: bytes, timeout: int = 120) -> str:
-    """Solve the AIGER; prefers rIC3 (ic3), falls back to yosys-abc."""
+    import warnings
+    warnings.warn("sat_via_aig is deprecated; use the CNF/SMT route",
+                  DeprecationWarning, stacklevel=2)
     r = sat_via_ric3(aig_bytes, timeout)
     if r != "unknown":
         return r
@@ -185,7 +186,11 @@ def sequential_aiger(transitions, widths, bad_pred):
         state_vars.update(range(blaster.symbols._base[name],
                                 blaster.symbols._base[name] + w))
     input_vars = sorted(v for v in syms if v not in state_vars)
-    latch_vars = sorted(state_vars)
+    latch_vars = []
+    for name in state_names:
+        w = widths[name]
+        base = blaster.symbols._base[name]
+        latch_vars.extend(range(base, base + w))
 
     I = len(input_vars)
     L = len(latch_vars)

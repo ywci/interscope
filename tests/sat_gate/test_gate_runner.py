@@ -31,21 +31,18 @@ def test_counter_inductive_pair():
 
 
 def test_fifo_memory_inductive_pair():
-    # memory-bearing design routes through the SMT array backend.  The base
-    # (initiation) query is now checked too; the SMT result has no DRAT
-    # certificate, so it is a soft FORWARD hint, not a soundness-critical action.
     results, _ = run_gate(_load("fifo"))
     cb = [r for r in results if r.property == "count_bound"]
     assert len(cb) == 1
     assert cb[0].base_status == "unsat"
     assert cb[0].step_status == "unsat"
-    assert cb[0].evidence_action is EvidenceAction.FORWARD
-    assert cb[0].certified is False
+    assert cb[0].evidence_action is EvidenceAction.PROVE_STEP
+    assert cb[0].certified is True
 
 
 def test_t3_certificate_required_for_prove_step(monkeypatch):
     import isir.verification.sat_gate.gate_runner as gr
-    monkeypatch.setattr(gr, "_t3_certified", lambda cnf: False)
+    monkeypatch.setattr(gr, "_t3_certified", lambda cnf, *a, **k: False)
     # force a cold certification cache so the mock is exercised, not a stale hit
     monkeypatch.setattr(gr.sat_cache_store, "load_cert", lambda key: None)
     monkeypatch.setattr(gr.sat_cache_store, "save_cert", lambda key, c: None)
@@ -79,6 +76,8 @@ def test_memory_base_entail_required(monkeypatch):
     # force a cold result cache so the mock is exercised, not a stale hit
     monkeypatch.setattr(gr.sat_cache_store, "load_result", lambda prefix, key: None)
     monkeypatch.setattr(gr.sat_cache_store, "save_result", lambda prefix, key, status: None)
+    monkeypatch.setattr(gr.sat_cache_store, "load_cert", lambda key: None)
+    monkeypatch.setattr(gr.sat_cache_store, "save_cert", lambda key, c: None)
     rows, _ = run_gate(_load("fifo"))
     cb = [r for r in rows if r.property == "count_bound"][0]
     assert cb.base_status == "sat"
@@ -287,3 +286,84 @@ def test_smt_and_membase_results_are_cached_and_reused():
         key = lambda r: (r.base_status, r.step_status,
                          r.evidence_action.value if r.evidence_action else None)
         assert [key(r) for r in rows1] == [key(r) for r in rows2]
+
+
+def test_houdini_wide_atom_pool_fallback(monkeypatch):
+    from isir.dialects import isir
+    from isir.verification.sat_gate import houdini_assembler as ha
+    from isir.verification.sat_gate.gate_runner import (
+        GateResult, apply_houdini_to_rows,
+    )
+
+    mod = isir.SpecModule(name="hookspec_wide")
+    mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
+                                          data_type="bits<4>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="tick", condition="true",
+                                        actions=["(write x (add (read x) 1))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="p_low", kind="safety",
+        expression={"kind": "always", "operand": "(le (read x) 7)"}))
+    row = GateResult(property="p_low", base_status="unknown",
+                     step_status="sat", evidence_action=EvidenceAction.FORWARD)
+
+    pools = []
+    real = ha.run_houdini
+
+    def cap(pool, *a, **k):
+        pools.append(list(pool))
+        return real(pool, *a, **k)
+
+    monkeypatch.setattr(ha, "run_houdini", cap)
+    # this false target is normally caught by the bounded-cex prefilter; stub
+    # the prefilter out so the wide-pool fallback path is exercised
+    import importlib
+    bf = importlib.import_module("isir.verification.sat_gate.bounded_fallback")
+    monkeypatch.setattr(bf, "bounded_fallback", lambda *a, **k: "safe")
+    from isir.verification.sat_gate.gate_config import GateConfig
+    cfg = GateConfig(houdini_mode="property_directed")
+    assert apply_houdini_to_rows([row], mod, [], config=cfg) == 0
+    # the wide pool (target + template atoms) must have been tried after the narrow one
+    assert any(len(p) > 1 for p in pools)
+
+
+def test_houdini_ic3_mined_fallback_pool(monkeypatch, tmp_path):
+    from isir.dialects import isir
+    from isir.verification.sat_gate import houdini_assembler as ha
+    from isir.verification.sat_gate import aig_backend as ab
+    from isir.verification.sat_gate import sat_cache_store
+    from isir.verification.sat_gate.gate_runner import (
+        GateResult, apply_houdini_to_rows,
+    )
+
+    monkeypatch.setattr(sat_cache_store, "_CACHE_DIR", tmp_path / "cache")
+
+    mod = isir.SpecModule(name="hookspec_mined")
+    mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
+                                          data_type="bits<4>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(rule_name="tick", condition="true",
+                                        actions=["(write x (add (read x) 1))"]))
+    mod.property_ops.append(isir.SpecPropertyOp(
+        prop_name="p_low", kind="safety",
+        expression={"kind": "always", "operand": "(le (read x) 7)"}))
+    row = GateResult(property="p_low", base_status="unknown",
+                     step_status="sat", evidence_action=EvidenceAction.FORWARD)
+
+    mined = []
+    monkeypatch.setattr(ab, "mine_isir_invariants",
+                        lambda *a, **k: mined.append(1) or ["(le (read x) 2)"])
+    import importlib
+    bf = importlib.import_module("isir.verification.sat_gate.bounded_fallback")
+    monkeypatch.setattr(bf, "bounded_fallback", lambda *a, **k: "safe")
+    pools = []
+    real = ha.run_houdini
+
+    def cap(pool, *a, **k):
+        pools.append(list(pool))
+        return real(pool, *a, **k)
+
+    monkeypatch.setattr(ha, "run_houdini", cap)
+    from isir.verification.sat_gate.gate_config import GateConfig
+    cfg = GateConfig(houdini_mode="property_directed")
+    assert apply_houdini_to_rows([row], mod, [], config=cfg) == 0
+    assert mined, "mine_isir_invariants should have been called"
+    assert any("(le (read x) 2)" in p for p in pools)

@@ -26,7 +26,83 @@ def _resize(bits: List[int], w: int, blaster: BitBlaster) -> List[int]:
 
 
 
-def lower_term(term: Union[str, int, List], blaster: BitBlaster,
+def bound_width(term, widths: Dict[str, int]) -> int:
+    if isinstance(term, str):
+        term = parse_sexpr(term)
+    if isinstance(term, bool):
+        return 1
+    if isinstance(term, int):
+        return max(1, term.bit_length())
+    if isinstance(term, str):
+        return widths.get(term, 1)
+    if not isinstance(term, list) or not term:
+        return 1
+    op, args = term[0], term[1:]
+    try:
+        if op == "read":
+            return widths.get(args[0], 1)
+        if op == "const":
+            return max(1, int(args[0]).bit_length())
+        if op == "slice":
+            return int(args[2]) - int(args[3]) + 1
+        if op == "concat":
+            return bound_width(args[0], widths) + bound_width(args[1], widths)
+        if op == "ite":
+            return max(bound_width(args[1], widths), bound_width(args[2], widths))
+        if op == "add":
+            return 1 + max(bound_width(args[0], widths), bound_width(args[1], widths))
+        if op == "mul":
+            return bound_width(args[0], widths) + bound_width(args[1], widths)
+        if op in ("sub", "and", "or", "xor", "min", "max", "div", "mod", "rem"):
+            return max(bound_width(args[0], widths), bound_width(args[1], widths))
+        if op in ("not", "shl", "shr", "ashr", "rshift", "lshift"):
+            return bound_width(args[0], widths)
+        if op in ("eq", "neq", "le", "lte", "ge", "gte", "lt", "gt"):
+            return 1
+    except (IndexError, TypeError, ValueError):
+        return 1
+    return 1
+
+
+def struct_width(term, widths: Dict[str, int]) -> int:
+    """Structural (max-operand) width of a term (like smt_encode._term_width)."""
+    if isinstance(term, str):
+        term = parse_sexpr(term)
+    if isinstance(term, bool):
+        return 1
+    if isinstance(term, int):
+        return max(1, term.bit_length())
+    if isinstance(term, str):
+        return widths.get(term, 1)
+    if not isinstance(term, list) or not term:
+        return 1
+    op, args = term[0], term[1:]
+    try:
+        if op == "read":
+            return widths.get(args[0], 1)
+        if op == "const":
+            return int(args[1])
+        if op == "slice":
+            return int(args[2]) - int(args[3]) + 1
+        if op == "concat":
+            return struct_width(args[0], widths) + struct_width(args[1], widths)
+        if op == "ite":
+            return max(struct_width(args[1], widths), struct_width(args[2], widths))
+        if op in ("add", "sub", "and", "or", "xor", "mul", "div", "mod", "rem",
+                  "min", "max"):
+            return max(struct_width(args[0], widths), struct_width(args[1], widths))
+        if op in ("not", "shl", "shr", "ashr", "rshift", "lshift"):
+            return struct_width(args[0], widths)
+        if op in ("eq", "neq", "le", "lte", "ge", "gte", "lt", "gt"):
+            return 1
+    except (IndexError, TypeError, ValueError):
+        return 1
+    return 1
+
+
+
+
+def _lower_term_uncached(term: Union[str, int, List], blaster: BitBlaster,
                widths: Dict[str, int], width: Optional[int] = None,
                name_map: Optional[Dict[str, str]] = None) -> List[int]:
     """Lower a term S-expression to an LSB-first var list.
@@ -88,9 +164,15 @@ def lower_term(term: Union[str, int, List], blaster: BitBlaster,
                           b if op == "min" else a, out)
         return out
     if op in ("add", "sub"):
-        a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, name_map=name_map)
-        w = width or max(len(a), len(b))
+        if width is not None:
+            # context width from a comparison: thread it into both operands so
+            # nested add chains do not truncate
+            a = lower_term(args[0], blaster, widths, width=width, name_map=name_map)
+            b = lower_term(args[1], blaster, widths, width=width, name_map=name_map)
+        else:
+            a = lower_term(args[0], blaster, widths, name_map=name_map)
+            b = lower_term(args[1], blaster, widths, name_map=name_map)
+        w = max(width or 0, len(a), len(b))
         a = _resize(a, w, blaster)
         b = _resize(b, w, blaster)
         out = [blaster.cnf.new_var() for _ in range(w)]
@@ -122,7 +204,7 @@ def lower_term(term: Union[str, int, List], blaster: BitBlaster,
         out = [blaster.cnf.new_var() for _ in a]
         blaster.blast_not(a, out)
         return out
-    if op in ("eq", "neq", "le", "ge", "lt", "gt"):
+    if op in ("eq", "neq", "le", "lte", "ge", "gte", "lt", "gt"):
         # comparisons used in term position (1-bit boolean result).
         # Normalise operand widths (blast_eq/blast_ult silently truncate the
         # wider operand otherwise -> unsound).
@@ -138,13 +220,47 @@ def lower_term(term: Union[str, int, List], blaster: BitBlaster,
             out = blaster.cnf.new_var()
             blaster.gate_not(out, eq)
             return [out]
-        if op == "le":
+        if op in ("le", "lte"):
             return [blaster.blast_ule(a, b)]
-        if op == "ge":
+        if op in ("ge", "gte"):
             return [blaster.blast_ule(b, a)]
         if op == "lt":
             return [blaster.blast_ult(a, b)]
         return [blaster.blast_ult(b, a)]
+    if op == "mul":
+        # wide multiply: result width = wa + wb
+        a = lower_term(args[0], blaster, widths, name_map=name_map)
+        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        wa, wb = len(a), len(b)
+        w = wa + wb
+        z = blaster.const_false()
+        a = a + [z] * (w - wa)
+        b = b + [z] * (w - wb)
+        acc = None
+        for i in range(wb):
+            if i >= w:
+                break
+            row = [z] * w
+            for j in range(w):
+                if i + j < w:
+                    out = blaster.cnf.new_var()
+                    blaster.gate_and(out, a[j], b[i])
+                    row[i + j] = out
+            if acc is None:
+                acc = row
+            else:
+                nxt = [blaster.cnf.new_var() for _ in range(w)]
+                blaster.blast_add(acc, row, nxt)
+                acc = nxt
+        return acc if acc is not None else [z]
+    if op == "mod":
+        # Only constant moduli are supported (power-of-two: take the low bits).
+        a = lower_term(args[0], blaster, widths, name_map=name_map)
+        if isinstance(args[1], int) and args[1] > 0 \
+                and (args[1] & (args[1] - 1)) == 0:
+            nb = max(1, args[1].bit_length() - 1)
+            return a[:nb] if nb < len(a) else _resize(a, nb, blaster)
+        raise ValueError(f"unsupported mod: non-power-of-two {args[1]!r}")
     raise ValueError(f"unsupported term op: {op}")
 
 
@@ -216,8 +332,9 @@ def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
         blaster.gate_or(out, na, b)
         return out
     if op in ("eq", "neq"):
-        a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, name_map=name_map)
+        _wc = max(struct_width(args[0], widths), struct_width(args[1], widths))
+        a = lower_term(args[0], blaster, widths, width=_wc, name_map=name_map)
+        b = lower_term(args[1], blaster, widths, width=_wc, name_map=name_map)
         w = max(len(a), len(b))
         a = _resize(a, w, blaster)
         b = _resize(b, w, blaster)
@@ -227,15 +344,16 @@ def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
         out = blaster.cnf.new_var()
         blaster.gate_not(out, eq)
         return out
-    if op in ("le", "ge", "lt", "gt"):
-        a = lower_term(args[0], blaster, widths, name_map=name_map)
-        b = lower_term(args[1], blaster, widths, name_map=name_map)
+    if op in ("le", "lte", "ge", "gte", "lt", "gt"):
+        _wc = max(struct_width(args[0], widths), struct_width(args[1], widths))
+        a = lower_term(args[0], blaster, widths, width=_wc, name_map=name_map)
+        b = lower_term(args[1], blaster, widths, width=_wc, name_map=name_map)
         w = max(len(a), len(b))
         a = _resize(a, w, blaster)
         b = _resize(b, w, blaster)
-        if op == "le":
+        if op in ("le", "lte"):
             return blaster.blast_ule(a, b)
-        if op == "ge":
+        if op in ("ge", "gte"):
             return blaster.blast_ule(b, a)
         if op == "lt":
             return blaster.blast_ult(a, b)
@@ -267,16 +385,26 @@ def compile_transitions(transitions: Dict[str, Union[str, List]],
     Returns ``(blaster, primed_map)`` where ``primed_map`` maps each signal to
     its primed name (interned in the blaster's symbol table).
     """
+    global _LOWER_MEMO
     blaster = BitBlaster()
     primed_map: Dict[str, str] = {}
-    for name, next_expr in transitions.items():
-        w = widths[name]
-        nxt = lower_term(next_expr, blaster, widths)
-        pname = name + "'"
-        primed = [blaster.symbols.intern(pname, w) + i for i in range(w)]
-        eq = blaster.blast_eq(primed, nxt)
-        blaster.add_clause([eq])  # primed == nxt
-        primed_map[name] = pname
+    _prev_memo = _LOWER_MEMO
+    _LOWER_MEMO = {} if _USE_MEMO else None
+    try:
+        for name, next_expr in transitions.items():
+            w = widths[name]
+            nxt = lower_term(next_expr, blaster, widths)
+            # The lowered next-state term can be 1 bit wider than the declared
+            # signal (e.g. an 8-bit counter written from a 9-bit add/sub); the
+            # register assignment is modulo 2^w -> resize (truncate) to w.
+            nxt = _resize(nxt, w, blaster)
+            pname = name + "'"
+            primed = [blaster.symbols.intern(pname, w) + i for i in range(w)]
+            eq = blaster.blast_eq(primed, nxt)
+            blaster.add_clause([eq])  # primed == nxt
+            primed_map[name] = pname
+    finally:
+        _LOWER_MEMO = _prev_memo
     return blaster, primed_map
 
 
@@ -349,3 +477,31 @@ def compile_bad_cube_step_with_selectors(
         blaster.add_clause([-sel, lit_next])  # a_l -> l(s')
 
     return blaster, selectors
+
+
+_LOWER_MEMO = None
+_USE_MEMO = True
+
+
+def lower_term(term: Union[str, int, List], blaster: BitBlaster,
+               widths: Dict[str, int], width: Optional[int] = None,
+               name_map: Optional[Dict[str, str]] = None) -> List[int]:
+    global _LOWER_MEMO
+    if _LOWER_MEMO is not None and name_map is None:
+        key = None
+        try:
+            from isir.verification.sat_gate.function_inliner import sexpr_to_string
+            key = (sexpr_to_string(term) if not isinstance(term, str) else term,
+                   width)
+            hit = _LOWER_MEMO.get(key)
+            if hit is not None:
+                return hit
+        except Exception:  # noqa: BLE001
+            key = None
+        out = _lower_term_uncached(term, blaster, widths, width=width,
+                                   name_map=name_map)
+        if key is not None:
+            _LOWER_MEMO[key] = out
+        return out
+    return _lower_term_uncached(term, blaster, widths, width=width,
+                                name_map=name_map)

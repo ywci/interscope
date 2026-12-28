@@ -34,6 +34,7 @@ def test_smt_slice_and_shift_emit():
 def test_smt_mul_div_mod_emit():
     widths = {"a": 4, "b": 4}
     env = {"a": "a", "b": "b"}
-    assert _term("(mul (read a) (read b))", widths, env) == "(bvmul a b)"
+    # mul grows: width = wa + wb (like mul_full), so operands are zero-extended before bvmul.
+    assert _term("(mul (read a) (read b))", widths, env) == "(bvmul ((_ zero_extend 4) a) ((_ zero_extend 4) b))"
     assert _term("(div (read a) (read b))", widths, env) == "(bvudiv a b)"
     assert _term("(mod (read a) (read b))", widths, env) == "(bvurem a b)"

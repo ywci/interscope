@@ -420,6 +420,23 @@ def certify_conjunction(conjunction: Optional[str],
 
     if not conjunction:
         return {"base": "unknown", "step": "unknown", "certified": False}
+    _ckey = None
+    try:
+        import json as _json
+        from isir.verification.sat_gate import sat_cache_store as _scs
+        _ckey = _scs.result_key({
+            "kind": "houdini-conjunction-cert",
+            "conj": conjunction,
+            "t": sorted(transitions.items()),
+            "w": sorted(widths.items()),
+            "i": sorted(init.items()),
+            "aig": bool(use_aig),
+        })
+        _cached = _scs.load_result("houcert", _ckey)
+        if _cached is not None:
+            return _json.loads(_cached)
+    except Exception:  # noqa: BLE001
+        _ckey = None
     try:
         base = compile_base_entail(init, conjunction, widths)
         step = compile_ind_step(conjunction, transitions, widths)
@@ -437,7 +454,13 @@ def certify_conjunction(conjunction: Optional[str],
             dual = _dual_encoder_agrees(conjunction, init, transitions, widths)
             certified = (_t3_certified(base.cnf) and _t3_certified(step.cnf)
                          and dual)
-        return {"base": bs, "step": ss, "certified": certified}
+        _res = {"base": bs, "step": ss, "certified": certified}
+        if _ckey is not None:
+            try:
+                _scs.save_result("houcert", _ckey, _json.dumps(_res))
+            except Exception:  # noqa: BLE001
+                pass
+        return _res
     except Exception:
         return {"base": "unknown", "step": "unknown", "certified": False}
 
@@ -619,3 +642,72 @@ def positive_examples_from_spec(spec_module, steps: int = 4):
             cur = nxt
             out.append({k: v for k, v in cur.items() if k in init})
     return out
+
+
+def _init_predicate(init: Dict[str, int]) -> str:
+    """Init values -> a conjunction of (eq (read n) v) literals."""
+    parts = [f"(eq (read {n}) {v})" for n, v in sorted(init.items())]
+    if not parts:
+        return "true"
+    return "(and " + " ".join(parts) + ")" if len(parts) > 1 else parts[0]
+
+
+def run_houdini_ic3(transitions: Dict[str, str], widths: Dict[str, int],
+                    init: Dict[str, int], bad_pred: str,
+                    candidates: List[str], max_frames: int = 16,
+                    cti_probe_k: int = 2) -> Dict[str, object]:
+    from isir.verification.sat_gate.relative_induction import (
+        check_local_relative_induction,
+    )
+    from isir.verification.sat_gate.smt_encode import (
+        solve_smt_reachability, solve_smt_ind_step, solve_smt_base_entail,
+    )
+
+    init_pred = _init_predicate(init)
+    # frames are OVER-approximations: F_0 = Init (exact); F_{i+1} = the
+    # conjunction of candidates inductive RELATIVE to F_i (the Houdini clause
+    # selection per level), which is WEAKER (larger) than F_i.
+    frames: List[str] = [init_pred]
+
+    for k in range(max_frames):
+        frame = frames[-1]
+        # (1) BMC: is bad reachable in <= k+1 steps from Init?
+        try:
+            if solve_smt_reachability(init, transitions, widths, bad_pred,
+                                      k + 1) == "sat":
+                return {"status": "counterexample", "depth": k + 1,
+                        "frames": frames, "frame_count": len(frames)}
+        except Exception:
+            pass
+
+        # (2) relative induction: candidates preserved against the current frame
+        new_lemmas: List[str] = []
+        for c in candidates:
+            try:
+                r = check_local_relative_induction(c, [frame], transitions,
+                                                   widths, use_cache=False)
+                if r.status == "unsat":
+                    new_lemmas.append(c)
+            except Exception:
+                continue
+
+        # (3) fixpoint: the next frame equals the current one -> inductive.
+        next_frame = _conjoin(new_lemmas) if new_lemmas else "true"
+        if next_frame == frame:
+            try:
+                ind = solve_smt_ind_step(frame, transitions, widths) == "unsat"
+                init_ok = solve_smt_base_entail(init, frame, widths) == "unsat"
+                excl_bad = solve_smt_base_entail(
+                    {}, f"(not (and {frame} {bad_pred}))", widths) == "unsat"
+            except Exception:
+                ind = init_ok = excl_bad = False
+            if ind and init_ok and excl_bad:
+                return {"status": "safe", "depth": k,
+                        "frames": frames, "frame_count": len(frames)}
+            # not inductive yet -> keep a monotone over-approximation
+            next_frame = frame if next_frame == "true" else next_frame
+
+        frames.append(next_frame)
+
+    return {"status": "inconclusive", "depth": max_frames,
+            "frames": frames, "frame_count": len(frames)}

@@ -1,5 +1,4 @@
 # tests/sat_gate/test_ic3_clause_mining.py
-"""B7: name-aware ABC .pla -> ISIR candidate translation."""
 
 from isir.verification.sat_gate.ic3_clause_mining import (
     parse_aiger_latch_symbols, parse_pla, name_aware_candidates,

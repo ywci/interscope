@@ -987,6 +987,111 @@ install_kalyx() {
     fi
 }
 
+install_drat_trim() {
+    if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+
+    # drat-trim: fast C DRAT checker (source in its own third_party/drat-trim/
+    # sub-folder; the Python check_drat is the fallback).  It validates the
+    # large memory-CNF proofs (~1 min vs ~20 min in Python).
+    local DRAT_DIR="$SCRIPT_DIR/third_party/drat-trim"
+    local DRAT_SRC="$DRAT_DIR/drat-trim.c"
+    local DRAT_BIN="$DRAT_DIR/drat-trim"
+
+    if [[ -x "$DRAT_BIN" ]]; then
+        log_info "drat-trim already built at third_party/drat-trim/drat-trim."
+        return 0
+    fi
+    if [[ -x "$SCRIPT_DIR/build/drat-trim" ]]; then
+        log_info "drat-trim already built at build/drat-trim."
+        return 0
+    fi
+    if command -v drat-trim &>/dev/null; then
+        log_info "drat-trim already installed."
+        return 0
+    fi
+
+    local CC_BIN="${CC:-}"
+    if [[ -z "$CC_BIN" ]]; then
+        if command -v cc &>/dev/null; then
+            CC_BIN=cc
+        elif command -v gcc &>/dev/null; then
+            CC_BIN=gcc
+        else
+            log_warning "No C compiler found; drat-trim (fast C DRAT checker) will be unavailable."
+            return 0
+        fi
+    fi
+
+    mkdir -p "$DRAT_DIR"
+    if [[ ! -f "$DRAT_SRC" ]]; then
+        log_info "Fetching drat-trim source into third_party/drat-trim/ ..."
+        if ! curl -fsSL --retry 2 --retry-delay 10 --max-time 300 \
+                -o "$DRAT_SRC" \
+                "https://raw.githubusercontent.com/marijnheule/drat-trim/master/drat-trim.c"; then
+            rm -f "$DRAT_SRC"
+            log_warning "Could not fetch drat-trim.c; the fast (C) DRAT checker will be unavailable."
+            return 0
+        fi
+    fi
+    if "$CC_BIN" -O3 -o "$DRAT_BIN" "$DRAT_SRC" -lm; then
+        chmod +x "$DRAT_BIN"
+        log_success "drat-trim built at third_party/drat-trim/drat-trim."
+    else
+        log_warning "drat-trim build failed; the Python DRAT checker remains available."
+    fi
+}
+
+install_mpfr() {
+    if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+
+    # MPFR is required by the Bitwuzla build inside `cargo install rIC3`
+    # (smtif-bitwuzla); there is one installed version, in its own prefix
+    # third_party/mpfr/ (the source build tree third_party/mpfr-4.2.1/ and the
+    # tarball are only used to build it and are removed afterwards).
+    local MPFR_VERSION="4.2.1"
+    local MPFR_PREFIX="$SCRIPT_DIR/third_party/mpfr"
+    if [[ -f "$MPFR_PREFIX/lib/pkgconfig/mpfr.pc" ]]; then
+        log_info "MPFR $MPFR_VERSION already installed at third_party/mpfr."
+        return 0
+    fi
+    if command -v pkg-config &>/dev/null && pkg-config --exists mpfr 2>/dev/null; then
+        log_info "System MPFR found ($(pkg-config --modversion mpfr)); using it."
+        return 0
+    fi
+
+    local MPFR_TARBALL="$SCRIPT_DIR/third_party/mpfr.tar.xz"
+    local MPFR_BUILD="$SCRIPT_DIR/third_party/mpfr-$MPFR_VERSION"
+    if [[ ! -f "$MPFR_TARBALL" ]]; then
+        log_info "Fetching MPFR $MPFR_VERSION source into third_party/ ..."
+        if ! curl -fsSL --retry 2 --retry-delay 10 --max-time 600 \
+                -o "$MPFR_TARBALL" \
+                "https://ftp.gnu.org/gnu/mpfr/mpfr-$MPFR_VERSION.tar.xz"; then
+            rm -f "$MPFR_TARBALL"
+            log_warning "Could not fetch MPFR $MPFR_VERSION; rIC3's Bitwuzla dependency may not build."
+            return 0
+        fi
+    fi
+    if [[ ! -d "$MPFR_BUILD" ]]; then
+        mkdir -p "$MPFR_BUILD" && tar xJf "$MPFR_TARBALL" -C "$MPFR_BUILD" --strip-components=1 || {
+            log_warning "Could not unpack MPFR source."
+            return 0
+        }
+    fi
+    log_info "Building MPFR $MPFR_VERSION into third_party/mpfr/ ..."
+    if (cd "$MPFR_BUILD" && ./configure --prefix="$MPFR_PREFIX" >/dev/null 2>&1 \
+            && make -j4 >/dev/null 2>&1 && make install >/dev/null 2>&1); then
+        # keep a single installed copy: drop the source build tree + tarball
+        rm -rf "$MPFR_BUILD" "$MPFR_TARBALL"
+        log_success "MPFR $MPFR_VERSION installed at third_party/mpfr."
+    else
+        log_warning "MPFR build failed; rIC3's Bitwuzla dependency may not build."
+    fi
+}
+
 install_ric3() {
     if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
         return 0
@@ -1006,6 +1111,20 @@ install_ric3() {
     if ! command -v cargo &>/dev/null; then
         log_warning "cargo not found; rIC3 (IC3/PDR backend) will be unavailable."
         return 0
+    fi
+
+    # Bitwuzla (built by cargo install rIC3) needs MPFR + GMP.  Point pkg-config
+    # at third_party/mpfr and the compiler at Homebrew's GMP when available.
+    if [[ -d "$SCRIPT_DIR/third_party/mpfr/lib/pkgconfig" ]]; then
+        export PKG_CONFIG_PATH="$SCRIPT_DIR/third_party/mpfr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+    if command -v brew &>/dev/null; then
+        local GMP_PREFIX
+        GMP_PREFIX="$(brew --prefix gmp 2>/dev/null || true)"
+        if [[ -n "$GMP_PREFIX" && -d "$GMP_PREFIX/lib" ]]; then
+            export LIBRARY_PATH="$GMP_PREFIX/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+            export CPATH="$GMP_PREFIX/include${CPATH:+:$CPATH}"
+        fi
     fi
 
     # rIC3's native deps (cadical / kissat / bitwuzla) need cmake + meson.
@@ -1150,13 +1269,13 @@ ${BOLD}Usage:${RESET}
 
 ${BOLD}Options:${RESET}
   -h, --help            Show this help message and exit.
-  --no-external         Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, Kalyx, iverilog, SymbiYosys, rIC3).
+  --no-external         Skip installation of external tools (rocq‑mcp, ACL2, acl2‑mcp, Kōika, Kalyx, iverilog, SymbiYosys, drat-trim, rIC3).
   --install-koika-switch  Automatically create the correct opam switch for Kōika (OCaml 4.14.2 + Coq 8.18).
 
 ${BOLD}Description:${RESET}
   Sets up a Python virtual environment using uv and installs all required
   Python packages.  It also attempts to install external verification tools
-  (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys with Z3, and rIC3) using the system
+  (rocq‑mcp, ACL2, acl2‑mcp, Kōika, SymbiYosys with Z3, drat-trim, and rIC3) using the system
   package manager or opam.  If automatic installation fails, clear instructions are printed.
 EOF
 }
@@ -1196,6 +1315,8 @@ install_iverilog
 install_koika
 install_kalyx
 install_symbiyosys
+install_drat_trim
+install_mpfr
 install_ric3
 
 if [[ "$INSTALL_EXTERNAL" == "true" ]]; then

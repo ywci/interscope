@@ -43,11 +43,10 @@ module:
 """
 
 
-def test_write_conflict_first_rule_wins():
+def test_write_conflict_later_rule_wins():
     spec = _module(CONFLICT)
     t = transitions_of(spec)
-    # the outermost ite must be the FIRST rule's condition (sel)
-    assert t["x"].startswith("(ite sel")
+    assert t["x"].startswith("(ite (not sel)")
 
 
 def test_read_during_write_uses_old_value():

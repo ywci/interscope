@@ -1,5 +1,4 @@
 # tests/sat_gate/test_relative_induction.py
-"""B1: COI support slicing, dependency graph, and relative-induction schedule."""
 
 from isir.verification.sat_gate.relative_induction import (
     build_dependency_graph, schedule, sliced_transitions,

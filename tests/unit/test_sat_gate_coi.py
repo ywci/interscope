@@ -164,17 +164,18 @@ def test_session_pool_reuses_one_session_across_properties():
     assert len(_SESSION_POOL) == 1, list(_SESSION_POOL)
     _SESSION_POOL.clear()
 
-def test_gate_results_reproduce_via_disk_cache_in_a_fresh_process():
+def test_gate_results_reproduce_via_disk_cache_in_a_fresh_process(tmp_path,
+                                                                  monkeypatch):
     """A cold process whose disk cache is warm must reproduce the gate
     verdicts without recompiling the T fragments."""
+    import os
     import subprocess, sys, textwrap
     from isir.dialects import isir
     from isir.verification.sat_gate.gate_runner import run_gate
     from isir.verification.sat_gate import sat_cache_store
-    import shutil
     from isir.utils.config_loader import get_project_root
-    cache_dir = get_project_root() / "build" / "sat_cache"
-    shutil.rmtree(cache_dir, ignore_errors=True)
+    cache_dir = tmp_path / "sat_cache"
+    monkeypatch.setattr(sat_cache_store, "_CACHE_DIR", cache_dir)
     mod = isir.SpecModule(name="fresh")
     mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
                                           data_type="bits<4>", initial=0))
@@ -205,8 +206,11 @@ def test_gate_results_reproduce_via_disk_cache_in_a_fresh_process():
         results, _ = run_gate(mod)
         print("|".join(r.property + ":" + r.step_status for r in results))
     ''')
+    env = dict(os.environ)
+    env["ISIR_SAT_CACHE_DIR"] = str(cache_dir)
     out = subprocess.run([sys.executable, "-c", script],
-                         capture_output=True, text=True, timeout=120)
+                         capture_output=True, text=True, timeout=120,
+                         env=env)
     assert out.returncode == 0, out.stderr[-600:]
     assert "p0:sat" in out.stdout and "p1:unsat" in out.stdout, out.stdout
 
