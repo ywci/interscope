@@ -1,7 +1,6 @@
 # src/isir/verification/sat_gate/symbolic_index.py
 #
-# Symbolic-index (representative-cell) abstraction for large-memory invariants
-# (notes 290/291).
+# Symbolic-index (representative-cell) abstraction for large-memory invariants.
 #
 # A property / transition that only reads/writes a finite set of index terms
 # (e.g. the property's index inputs, a write index, or addresses derived from
@@ -17,7 +16,6 @@
 # concrete invariant.
 
 from typing import Dict, List, Optional
-
 from isir.utils.expr import parse_sexpr
 from isir.verification.sat_gate.function_inliner import sexpr_to_string
 

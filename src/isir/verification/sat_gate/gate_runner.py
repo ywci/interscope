@@ -78,7 +78,7 @@ def _t3_certified(cnf, clause_limit=None) -> bool:
 
 def _certify_symbolic_system(sx, clause_limit=None):
     """T3 + dual-encoder certification for an abstract (symbolic-index or
-    hierarchical) system, with the persistent cert cache (notes 301/312).
+    hierarchical) system, with the persistent cert cache.
 
     Returns ``(certified, cache_reused)``.
     """

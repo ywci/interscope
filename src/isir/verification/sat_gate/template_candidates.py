@@ -1,6 +1,6 @@
 # src/isir/verification/sat_gate/template_candidates.py
 #
-# Deterministic Houdini candidate templates (notes 239-242).
+# Deterministic Houdini candidate templates.
 #
 # Two atom families:
 #   * pairwise signal implications ``(implies (read a) (read b))`` over 1-bit

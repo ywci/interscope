@@ -387,7 +387,7 @@ This closes the loop between bounded model checking (fast but incomplete) and th
 
 ## 🚦 SAT-Gating
 
-SAT-gating is a bounded-SAT pre-filter that runs before the expensive LLM/prover call on inductive `always` obligations. It is enabled by default (GO after notes 325–326); disable it with `sat_gating_enabled: false` in `conf/config.yaml`, or opt in per run with `--sat-gate` (verify). The gate bit-blasts `BASE_ENTAIL` and `IND_STEP` queries from the ISIR model and:
+SAT-gating is a bounded-SAT pre-filter that runs before the expensive LLM/prover call on inductive `always` obligations. It is enabled by default; disable it with `sat_gating_enabled: false` in `conf/config.yaml`, or opt in per run with `--sat-gate` (verify). The gate bit-blasts `BASE_ENTAIL` and `IND_STEP` queries from the ISIR model and:
 
 - **short-circuits** obligations whose certified UNSAT pair proves the invariant inductive (`SAT_GATED`); soundness-critical UNSAT verdicts are certified by standalone DRAT proofs (CaDiCaL) plus dual-encoder agreement, and SAT-driven hard actions require a composed replay;
 - **parks** obligations with heuristic evidence instead of deleting them, and resurrects parked nodes when the active tier is exhausted;
@@ -403,7 +403,7 @@ sat_gating_enabled: true          # master switch
 sat_gating:
   cex_probe: { enabled: true }    # prune a real counterexample (skip the prover)
   cti_probe: { enabled: true }    # resolve a non-inductive step via the CTI reachability probe
-  houdini: { assembler: { enabled: true } }   # Houdini assembler
+  houdini: { assembler: { enabled: true, mode: property_directed } }   # Houdini assembler (property_directed | classic_largest)
   aig_backend: { enabled: false }            # opt-in AIG solve backend
 ```
 
@@ -422,6 +422,19 @@ the small memories are bit-blasted (`memory_cnf`), the big ones symbolic-indexed
 `scripts/gate_parallel.py --jobs N` (for externally loaded specs:
 `--external-loader --loader-path DIR` or `$ISIR_SPEC_LOADER_PATH`); keep N
 small for memory-heavy specs.
+
+**Property-directed Houdini and quantified induction.** The Houdini assembler
+runs in `mode: property_directed` by default (see the YAML above): it greedily
+drops candidate lemmas relative to the target until the surviving set is
+inductive, and for non-inductive targets it falls back to a wider template-atom
+pool and then an IC3/PDR-mined candidate pool. For a property whose *check
+inputs* (e.g. `chk_i`/`chk_h` that appear in the property but not the
+transition) make the QF-ABV free-variable induction step look non-inductive, the
+`quantified_induction` module
+(`isir.verification.sat_gate.quantified_induction`) checks the correct
+∀-quantified step by Skolemizing the conclusion and instantiating the
+∀-antecedents at the transition's written indices; this closes the
+`axi_llc_evict_ownership` ownership invariants that the plain step cannot.
 
 **Measurements.** The gate reports its metrics on every run whenever it is enabled — there is no separate toggle; the counters are always computed and printed in the `--verify` SAT-gate log line:
 
