@@ -117,8 +117,17 @@ def _low_width(expr, widths) -> int:
     if op in ("eq", "neq", "lt", "le", "lte", "gt", "ge", "gte"):
         return 1
     if op in ("add", "sub", "and", "or", "xor", "shl", "shr",
-              "lshift", "rshift", "ashr", "mul"):
+              "lshift", "rshift", "ashr", "mul", "min", "max",
+              "div", "mod", "rem"):
         return max(_low_width(args[0], widths), _low_width(args[1], widths))
+    if op == "slice" and isinstance(args[1], int) and isinstance(args[2], int):
+        return args[1] - args[2] + 1
+    if op == "mul_full":
+        return _low_width(args[0], widths) + _low_width(args[1], widths)
+    if op == "clamp":
+        # (clamp mode a b): result width is the narrower operand (the bound),
+        # matching smt_encode._term_width.
+        return min(_low_width(args[1], widths), _low_width(args[2], widths))
     if op == "ite":
         return max(_low_width(args[1], widths), _low_width(args[2], widths))
     return 1
@@ -165,8 +174,63 @@ def _low_expr(expr, regs, inputs, widths) -> str:
     if op == "mul":
         a = _low_expr(args[0], regs, inputs, widths)
         b = _low_expr(args[1], regs, inputs, widths)
-        w = max(_low_width(args[0], widths), _low_width(args[1], widths))
+        wa = _low_width(args[0], widths)
+        wb = _low_width(args[1], widths)
+        w = max(wa, wb)
         return _mul_shift_add(a, b, w)
+    if op == "mul_full":
+        # Widening product: result width is wa + wb (matches the ISIR evaluator
+        # and smt_encode._term_width).  Fail closed if it does not fit the
+        # design's flat width rather than emitting a truncated product.
+        a = _low_expr(args[0], regs, inputs, widths)
+        b = _low_expr(args[1], regs, inputs, widths)
+        wa = _low_width(args[0], widths)
+        wb = _low_width(args[1], widths)
+        w = wa + wb
+        k_width = max(widths.values()) if widths else 1
+        if w > k_width:
+            raise ValueError(
+                f"mul_full result width {w} exceeds the design width {k_width}")
+        return _mul_shift_add(a, b, w)
+    if op == "slice":
+        # literal slice (slice value hi lo): extract bits [lo, hi] via
+        # (value >> lo) & mask.  Non-literal bounds fail closed.
+        hi, lo = args[1], args[2]
+        if not (isinstance(hi, int) and isinstance(lo, int)):
+            raise ValueError(f"non-literal slice bounds for kalyx: {hi!r}, {lo!r}")
+        if hi < lo:
+            raise ValueError(f"invalid slice bounds for kalyx: hi={hi} < lo={lo}")
+        value = _low_expr(args[0], regs, inputs, widths)
+        mask = (1 << (hi - lo + 1)) - 1
+        return (f'KBinop "and" (KBinop "lsr" ({value}) (KConst {lo})) '
+                f'(KConst {mask})')
+    if op in ("div", "mod"):
+        # power-of-two div/mod only: div a 2^k -> a >> k, mod a 2^k -> a & (2^k-1).
+        d = args[1]
+        if not isinstance(d, int):
+            raise ValueError(f"non-constant {op} divisor for kalyx: {d!r}")
+        if d <= 0 or (d & (d - 1)) != 0:
+            raise ValueError(f"non-power-of-two {op} divisor for kalyx: {d}")
+        k = d.bit_length() - 1
+        value = _low_expr(args[0], regs, inputs, widths)
+        if op == "div":
+            return f'KBinop "lsr" ({value}) (KConst {k})'
+        return f'KBinop "and" ({value}) (KConst {d - 1})'
+    if op in ("min", "max", "clamp"):
+        # unsigned min/max (and the 3-arg clamp the inliner emits for the
+        # min/max builtins): select a when a <=/>= b, else b.  Reuse the ite
+        # mask/select form.
+        if op == "clamp":
+            mode, a, b = args[0], args[1], args[2]
+        else:
+            mode, a, b = op, args[0], args[1]
+        a_expr = _low_expr(a, regs, inputs, widths)
+        b_expr = _low_expr(b, regs, inputs, widths)
+        cmp_op = "le" if mode == "min" else "ge"
+        c = f'KBinop "{cmp_op}" ({a_expr}) ({b_expr})'
+        mask = f'KSext 1 ({c})'
+        return (f'KBinop "or" (KBinop "and" ({a_expr}) ({mask})) '
+                f'(KBinop "and" ({b_expr}) (KUnop "not" ({mask})))')
     if op == "ite":
         c = _low_expr(args[0], regs, inputs, widths)
         t = _low_expr(args[1], regs, inputs, widths)
@@ -179,25 +243,33 @@ def _low_expr(expr, regs, inputs, widths) -> str:
     raise ValueError(f"unsupported op for kalyx (low-level): {op}")
 
 
-def _low_action(action, regs, inputs, widths) -> str:
+def _low_action(action, regs, inputs, widths, functions=None) -> str:
     import re
     m = re.match(r"\(write\s+(\w+)\s+(.+)\)\s*$", action.strip())
     if not m:
         raise ValueError(f"non-write action {action!r}")
     reg, expr = m.group(1), m.group(2)
-    return f'KWrite "{reg}" ({_low_expr(parse_sexpr(expr), regs, inputs, widths)})'
+    e = parse_sexpr(expr)
+    if functions:
+        from isir.verification.sat_gate.function_inliner import inline_functions
+        e = inline_functions(e, functions)
+    return f'KWrite "{reg}" ({_low_expr(e, regs, inputs, widths)})'
 
 
-def _low_rule(rule, regs, inputs, widths) -> str:
+def _low_rule(rule, regs, inputs, widths, functions=None) -> str:
     """A single-rule low-level k_body (KWrite/KSeq under an optional KIf)."""
-    acts = [_low_action(a, regs, inputs, widths)
+    acts = [_low_action(a, regs, inputs, widths, functions)
             for a in getattr(rule, "actions", []) or []]
     body = "KSkip"
     for a in acts:
         body = a if body == "KSkip" else f"KSeq ({body}) ({a})"
     cond = getattr(rule, "condition", None)
     if cond and cond != "true":
-        return f"KIf ({_low_expr(parse_sexpr(cond), regs, inputs, widths)}) ({body}) KSkip"
+        c = parse_sexpr(cond)
+        if functions:
+            from isir.verification.sat_gate.function_inliner import inline_functions
+            c = inline_functions(c, functions)
+        return f"KIf ({_low_expr(c, regs, inputs, widths)}) ({body}) KSkip"
     return body
 
 
@@ -224,14 +296,19 @@ def kalyx_supported(spec_module) -> Optional[str]:
     inputs = {n for n, _ in _inputs(spec_module)}
     all_widths = dict(widths)
     all_widths.update({n: w for n, w in _inputs(spec_module)})
+    # Inline non-recursive function calls (e.g. `gelu`, `square`) and the
+    # arithmetic builtins (`min`/`max` -> `clamp`) before the low-level render.
+    from isir.verification.sat_gate.function_inliner import functions_of, inline_functions
+    fns = functions_of(spec_module)
     for rule in getattr(spec_module, "rule_ops", []) or []:
         cond = getattr(rule, "condition", None)
         if cond and cond != "true":
             try:
                 if inputs:
-                    _low_expr(parse_sexpr(cond), regs, inputs, all_widths)
+                    _low_expr(inline_functions(parse_sexpr(cond), fns),
+                              regs, inputs, all_widths)
                 else:
-                    _dsl(parse_sexpr(cond), regs, widths)
+                    _dsl(inline_functions(parse_sexpr(cond), fns), regs, widths)
             except ValueError as e:
                 return str(e)
             except Exception:
@@ -239,9 +316,9 @@ def kalyx_supported(spec_module) -> Optional[str]:
         for action in getattr(rule, "actions", []) or []:
             try:
                 if inputs:
-                    _low_action(action, regs, inputs, all_widths)
+                    _low_action(action, regs, inputs, all_widths, fns)
                 else:
-                    _dsl(_write_value(action), regs, widths)
+                    _dsl(inline_functions(_write_value(action), fns), regs, widths)
             except ValueError as e:
                 return str(e)
             except Exception:
@@ -337,7 +414,9 @@ def _generate_low_level(spec_module, name, regs, widths, inputs) -> str:
     input_names = {n for n, _ in inputs}
     all_widths = dict(widths)
     all_widths.update({n: w for n, w in inputs})
-    body = _low_rule(rule, regs, input_names, all_widths)
+    from isir.verification.sat_gate.function_inliner import functions_of
+    fns = functions_of(spec_module)
+    body = _low_rule(rule, regs, input_names, all_widths, fns)
     k_width = max(list(widths.values()) + [w for _, w in inputs]) or 1
     return "\n".join([
         f"(* Kalyx | Design generated from ISIR '{name}' by InterScope. *)",

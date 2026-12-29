@@ -130,8 +130,8 @@ def test_kalyx_supported_rejects_unsupported_input_ops():
                                           data_type="bits<8>", initial=0))
     mod.rule_ops.append(isir.SpecRuleOp(
         rule_name="m", condition="true",
-        actions=["(write r (div (read a) 2))"]))
-    # div is not expressible in the low-level k_expr -> fail closed
+        actions=["(write r (div (read a) 6))"]))
+    # non-power-of-two div is not expressible in the low-level k_expr -> fail closed
     assert kalyx_supported(mod) is not None
 
 
@@ -359,3 +359,140 @@ def test_kalyx_testbench_drives_inputs():
     assert "reg [31:0] ra = 0;" in tb
     assert ".ra(ra)" in tb
     assert "ra = 32'd" in tb
+
+
+def test_low_level_min_max_render():
+    from isir.lowering.isir_to_kalyx import _low_expr
+    regs, inputs = {"r"}, {"a", "b"}
+    widths = {"r": 8, "a": 8, "b": 8}
+    mn = _low_expr(["min", ["read", "a"], ["read", "b"]], regs, inputs, widths)
+    assert 'KBinop "le"' in mn and 'KSext 1' in mn
+    mx = _low_expr(["max", ["read", "a"], ["read", "b"]], regs, inputs, widths)
+    assert 'KBinop "ge"' in mx and 'KSext 1' in mx
+
+
+def test_low_level_mul_full_render():
+    from isir.lowering.isir_to_kalyx import _low_expr
+    regs, inputs = {"r"}, {"a"}
+    widths = {"r": 16, "a": 8}
+    mf = _low_expr(["mul_full", ["read", "a"], ["read", "a"]], regs, inputs, widths)
+    assert 'KBinop "add"' in mf and 'KBinop "lsl"' in mf
+
+
+def test_low_width_min_max_mul_full():
+    from isir.lowering.isir_to_kalyx import _low_width
+    widths = {"a": 8, "b": 16}
+    assert _low_width(["min", ["read", "a"], ["read", "b"]], widths) == 16
+    assert _low_width(["max", ["read", "a"], ["read", "b"]], widths) == 16
+    assert _low_width(["mul_full", ["read", "a"], ["read", "b"]], widths) == 24
+
+
+def test_kalyx_supported_accepts_min_max_mul_full_and_functions():
+    # gelu: a function whose body uses min/max; square: mul_full.  Both must
+    # be inlined and accepted (the inliner expands min/max to 3-arg clamp).
+    gelu = isir.SpecModule(name="gelu")
+    gelu.inputs.append(isir.Interface(name="x", direction="input", data_type="bits<8>"))
+    gelu.state_ops.append(isir.SpecStateOp(state_name="out", kind="register",
+                                           data_type="bits<8>", initial=0))
+    gelu.functions.append({"name": "gelu", "params": [{"name": "x"}],
+                           "body": "(min (max 0 (sub x 32)) 255)"})
+    gelu.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write out (gelu x))"]))
+    assert kalyx_supported(gelu) is None
+
+    sq = isir.SpecModule(name="sq")
+    sq.inputs.append(isir.Interface(name="x", direction="input", data_type="bits<8>"))
+    sq.state_ops.append(isir.SpecStateOp(state_name="acc", kind="register",
+                                         data_type="bits<16>", initial=0))
+    sq.functions.append({"name": "square", "params": [{"name": "x"}],
+                         "body": "(mul_full x x)"})
+    sq.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write acc (square x))"]))
+    assert kalyx_supported(sq) is None
+
+
+def test_kalyx_supported_mul_full_exceeding_design_width_fails_closed():
+    mod = isir.SpecModule(name="overflow")
+    mod.inputs.append(isir.Interface(name="a", direction="input", data_type="bits<8>"))
+    mod.inputs.append(isir.Interface(name="b", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write r (mul_full (read a) (read b)))"]))
+    # 8*8 = 16 > design width 8 -> fail closed rather than truncate.
+    assert kalyx_supported(mod) is not None
+
+
+def test_kalyx_supported_still_rejects_unknown_ops():
+    # div/mod and other unsupported ops still fail closed after the extension.
+    mod = isir.SpecModule(name="div6")
+    mod.inputs.append(isir.Interface(name="a", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write r (div (read a) 6))"]))
+    assert kalyx_supported(mod) is not None
+
+
+def test_low_level_slice_render():
+    from isir.lowering.isir_to_kalyx import _low_expr
+    regs, inputs = {"r"}, {"a"}
+    widths = {"r": 8, "a": 8}
+    sl = _low_expr(["slice", ["read", "a"], 7, 0], regs, inputs, widths)
+    assert 'KBinop "and"' in sl and 'KBinop "lsr"' in sl
+
+
+def test_low_level_pow2_divmod_render():
+    from isir.lowering.isir_to_kalyx import _low_expr
+    regs, inputs = {"r"}, {"a"}
+    widths = {"r": 8, "a": 8}
+    dv = _low_expr(["div", ["read", "a"], 8], regs, inputs, widths)
+    assert 'KBinop "lsr"' in dv and 'KConst 3' in dv
+    md = _low_expr(["mod", ["read", "a"], 8], regs, inputs, widths)
+    assert 'KBinop "and"' in md and 'KConst 7' in md
+
+
+def test_low_level_slice_and_divmod_fail_closed():
+    import pytest
+    from isir.lowering.isir_to_kalyx import _low_expr
+    regs, inputs = {"r"}, {"a", "b"}
+    widths = {"r": 8, "a": 8, "b": 8}
+    # non-literal slice bounds
+    with pytest.raises(ValueError):
+        _low_expr(["slice", ["read", "a"], ["read", "b"], 0], regs, inputs, widths)
+    # non-power-of-two divisor
+    with pytest.raises(ValueError):
+        _low_expr(["div", ["read", "a"], 6], regs, inputs, widths)
+    with pytest.raises(ValueError):
+        _low_expr(["mod", ["read", "a"], 6], regs, inputs, widths)
+
+
+def test_kalyx_supported_accepts_slice_pow2_divmod():
+    mod = isir.SpecModule(name="sl")
+    mod.inputs.append(isir.Interface(name="a", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write r (mod (slice (read a) 7 4) 4))"]))
+    assert kalyx_supported(mod) is None
+
+
+def test_generate_inlines_functions_in_low_level_path():
+    from isir.lowering.isir_to_kalyx import generate
+    mod = isir.SpecModule(name="gelu")
+    mod.inputs.append(isir.Interface(name="x", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="out", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.functions.append({"name": "gelu", "params": [{"name": "x"}],
+                          "body": "(min (max 0 (sub x 32)) 255)"})
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="true",
+        actions=["(write out (gelu x))"]))
+    # generate() must inline the function to le/ge comparisons (not fail on `gelu`)
+    code = generate(mod)
+    assert 'KBinop "le"' in code and 'KBinop "ge"' in code
