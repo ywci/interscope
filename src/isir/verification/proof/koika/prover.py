@@ -2133,6 +2133,15 @@ class KoikaProver:
                 "  all: try (exfalso; match goal with [ H : ?b <> ?b |- _ ] => apply H; reflexivity end).\n"
                 "Qed."
 )
+            # Recursive skel is cheap (~1 s) on the transition theorems, while
+            # vm_compute can take minutes and still fail (e.g. dslasr) — try
+            # skel first, then fall back to vm_compute for huge terms.
+            candidates.append(
+                "Proof.\n"
+                "  intros.\n"
+                f"  skel {max_depth}.\n"
+                "Qed."
+)
             # Transition theorems whose conclusion is the composed next-state
             # projection reduce to the operand's RHS under computation;
             # vm_compute avoids the simpl/stack overflow on these large terms.
@@ -2143,12 +2152,6 @@ class KoikaProver:
                     "  vm_compute.\n"
                     "  reflexivity.\n"
                     "Qed."
-)
-            candidates.append(
-                "Proof.\n"
-                "  intros.\n"
-                f"  skel {max_depth}.\n"
-                "Qed."
 )
         else:
             # MC-proved lemma reuse: when the same property was proved by

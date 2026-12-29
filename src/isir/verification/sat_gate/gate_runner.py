@@ -153,7 +153,11 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
     the gate / trips the kill switch; it never bypasses certification.
     """
     metrics = metrics or GateMetrics()
-    if config is not None and not config.effective_enabled():
+    # Use the dataclass defaults when no config is passed (e.g. the CLI's
+    # --sat-gate), so the defaults (hierarchical CNF, Houdini assembler) apply
+    # instead of the stale getattr fallbacks below.
+    config = config or GateConfig()
+    if not config.effective_enabled():
         return [], metrics
     _mem_max = getattr(config, "memory_cnf_max_bits", 1024)
     _ring_max = getattr(config, "ring_buffer_max_bits", 256)

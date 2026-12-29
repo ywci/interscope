@@ -131,8 +131,11 @@ def _term_width(term, widths: Dict[str, int],
                   "min", "max"):
             return max(_term_width(term[1], widths, memories, functions=functions),
                        _term_width(term[2], widths, memories, functions=functions))
-        if op in ("not", "shl", "shr", "ashr", "rshift", "lshift"):
+        if op == "not":
             return _term_width(term[1], widths, memories, functions=functions)
+        if op in ("shl", "shr", "ashr", "rshift", "lshift"):
+            return max(_term_width(term[1], widths, memories, functions=functions),
+                       _term_width(term[2], widths, memories, functions=functions))
         if functions and op in functions:
             return functions[op][1]
     return 1
@@ -297,8 +300,13 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         aw = _term_width(args[0], widths, memories, functions=functions)
         n = _term(args[1], widths, env, memories=memories, functions=functions)
         nw = _term_width(args[1], widths, memories, functions=functions)
-        if nw < aw:
-            n = f"((_ zero_extend {aw - nw}) {n})"
+        # Result width is max(operand widths) (the evaluator wraps by op_w), so
+        # widen whichever side is narrower (e.g. `(shl 1 rb)` at 32 bits).
+        w = max(aw, nw)
+        if aw < w:
+            a = f"((_ zero_extend {w - aw}) {a})"
+        if nw < w:
+            n = f"((_ zero_extend {w - nw}) {n})"
         f = {"shl": "bvshl", "lshift": "bvshl",
              "shr": "bvlshr", "rshift": "bvlshr",
              "ashr": "bvashr"}[op]
@@ -364,7 +372,9 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
         return f"({f} {a} {b})"
     if op in ("add", "sub", "and", "or", "xor"):
         # Masking: `and`/`or` with a narrower constant operand truncates the
-        # wider operand to the constant's width (e.g. `(and x 255)` -> 8-bit).
+        # wider operand to the constant's width (e.g. `(and x 255)` -> 8-bit),
+        # then zero-extends the result back to the max operand width so the
+        # emitted width matches `_term_width`.
         if op in ("and", "or") and isinstance(args[1], int):
             wc = _term_width(args[1], widths, memories, functions=functions)
             ww = _term_width(args[0], widths, memories, functions=functions)
@@ -373,7 +383,7 @@ def _term(term, widths: Dict[str, int], env: Dict[str, str],
                 b = _term(args[1], widths, env, memories=memories, functions=functions)
                 a = f"((_ extract {wc - 1} 0) {a})"
                 f = "bvand" if op == "and" else "bvor"
-                return f"({f} {a} {b})"
+                return f"((_ zero_extend {ww - wc}) ({f} {a} {b}))"
         wa, wb = (_term_width(args[0], widths, memories, functions=functions),
                   _term_width(args[1], widths, memories, functions=functions))
         if op == "add" and width is not None:
@@ -948,7 +958,11 @@ def _transition_query_asserts(operand, cond_pred, init_values, widths,
                 asserts.append(f"(assert (= {env[n]} (_ bv{v} {w})))")
     if cond_pred is not None:
         asserts.append(f"(assert {_pred(cond_pred, widths, env, memories=memories, functions=functions)})")
-    rewritten = _rewrite_transition_operand(operand, primed)
+    # Only STATE names have a primed (next-state) variable; inputs are not
+    # stateful, so `(read input)` in an operand must stay the same input
+    # (priming it to an unconstrained `__primed_input` gives a spurious result).
+    _state_primed = {k: v for k, v in primed.items() if k in init_values}
+    rewritten = _rewrite_transition_operand(operand, _state_primed)
     asserts.append(f"(assert (not {_pred(rewritten, widths, merged_env, memories=memories, functions=functions)}))")
     for cube in (blocked_cubes or []):
         if isinstance(cube, tuple) and len(cube) == 2:

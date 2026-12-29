@@ -38,3 +38,32 @@ def test_smt_mul_div_mod_emit():
     assert _term("(mul (read a) (read b))", widths, env) == "(bvmul ((_ zero_extend 4) a) ((_ zero_extend 4) b))"
     assert _term("(div (read a) (read b))", widths, env) == "(bvudiv a b)"
     assert _term("(mod (read a) (read b))", widths, env) == "(bvurem a b)"
+
+
+def test_masked_and_operand_keeps_max_width():
+    """`(and x c)` with a narrower constant must still render at max width.
+
+    The masking branch extracts only the constant's width; the result must be
+    zero-extended back to `_term_width`'s width or a width-trusting caller
+    (`_term_at_width`, eq/compare coercion) emits an ill-sorted term.
+    """
+    from isir.verification.sat_gate.smt_encode import _term, _term_at_width, _term_width
+
+    widths = {"x": 32}
+    env = {"x": "x"}
+    expr = ["and", ["read", "x"], 1]
+    assert _term_width(expr, widths) == 32
+    t = _term(expr, widths, env)
+    assert t == "((_ zero_extend 31) (bvand ((_ extract 0 0) x) (_ bv1 1)))"
+    assert _term_at_width(expr, 32, widths, env) == t
+
+
+def test_shift_widens_narrow_operand_to_max_width():
+    """`(shl 1 rb)` must be encoded at max operand width (32), not 1."""
+    from isir.verification.sat_gate.smt_encode import _term, _term_width
+
+    widths = {"rb": 32}
+    env = {"rb": "rb"}
+    expr = ["shl", 1, ["read", "rb"]]
+    assert _term_width(expr, widths) == 32
+    assert _term(expr, widths, env) == "(bvshl ((_ zero_extend 31) (_ bv1 1)) rb)"
