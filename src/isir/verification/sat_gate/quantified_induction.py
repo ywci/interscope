@@ -67,6 +67,27 @@ def _free_inputs(pred, inputs: Sequence[str]) -> List[str]:
     return [n for n in inputs if re.search(rf"\b{re.escape(n)}\b", s)]
 
 
+def _width_domains(widths, memories, prop_check_inputs, line_terms, holder_terms):
+    """Instantiation domains keyed by exact SMT width.
+
+    A check input may only be instantiated with terms of the SAME width —
+    substituting a 14-bit term for a 10-bit check input is a z3 sort error.
+    Group the Skolems and the written indices by their exact width.
+    """
+    sk = {c: f"sk_{c}" for c in prop_check_inputs}
+    by_width: Dict[int, List[str]] = {}
+    for c in prop_check_inputs:
+        by_width.setdefault(widths[c], []).append(sk[c])
+    for _t in list(line_terms) + list(holder_terms):
+        try:
+            _w = E._term_width(_t, widths, memories=memories)
+        except Exception:
+            _w = None
+        if _w is not None and _t not in by_width.get(_w, []):
+            by_width.setdefault(_w, []).append(_t)
+    return sk, by_width
+
+
 def check_quantified_step(spec, prop_expr, strengthening: Sequence,
                           check_inputs: Sequence[str],
                           prop_check_inputs: Sequence[str],
@@ -107,14 +128,14 @@ def check_quantified_step(spec, prop_expr, strengthening: Sequence,
         decls.append(f"(declare-const sk_{c} (_ BitVec {widths[c]}))")
         widths[f"sk_{c}"] = widths[c]
 
-    # per-width instantiation domains: skolem (if that width is in the property)
-    # plus the written indices of that width.
-    line_dom = [sk[c] for c in prop_check_inputs if widths[c] > 5] + line_terms
-    hold_dom = [sk[c] for c in prop_check_inputs if widths[c] <= 5] + holder_terms
+    # per-width instantiation domains: skolems and written indices grouped by
+    # exact SMT width (a check input may only take terms of its own width).
+    sk, by_width = _width_domains(widths, memories, prop_check_inputs,
+                                  line_terms, holder_terms)
 
     for pred in (prop_expr, *strengthening):
         free = _free_inputs(pred, check_inputs)
-        domains = [(hold_dom if widths[c] <= 5 else line_dom) for c in free]
+        domains = [by_width.get(widths[c], []) for c in free]
         for combo in itertools.product(*domains):
             sub = dict(env)
             for c, t in zip(free, combo):
@@ -310,13 +331,12 @@ def certify_property(spec, prop_name):
         widths[f"sk_{c}"] = widths[c]
 
     line_terms, holder_terms = collect_write_terms(spec)
-    sk = {c: f"sk_{c}" for c in prop_check_inputs}
-    line_dom = [sk[c] for c in prop_check_inputs if widths[c] > 5] + line_terms
-    hold_dom = [sk[c] for c in prop_check_inputs if widths[c] <= 5] + holder_terms
+    sk, by_width = _width_domains(widths, memories, prop_check_inputs,
+                                  line_terms, holder_terms)
     conjuncts = []
     for pred in (inv, *strengthening):
         free = _free_inputs(pred, check_inputs)
-        domains = [(hold_dom if widths[c] <= 5 else line_dom) for c in free]
+        domains = [by_width.get(widths[c], []) for c in free]
         for combo in itertools.product(*domains):
             conjuncts.append(_substitute(pred, {c: t for c, t in zip(free, combo)}))
     inv_sexpr = ["and"] + conjuncts
