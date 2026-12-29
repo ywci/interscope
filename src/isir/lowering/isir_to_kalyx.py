@@ -331,20 +331,6 @@ def _low_body_multi(spec_module, regs, inputs, widths, functions) -> str:
 
 def kalyx_supported(spec_module) -> Optional[str]:
     """None when the design fits kalyx's subset, else the rejection reason."""
-    # Kalyx's Calyx emission has no initial-value term (k_init is only in the
-    # Coq semantics), so the compiled RTL starts at zero.  Fail closed on a
-    # declared non-zero initial value instead of emitting a divergent design.
-    for _st in getattr(spec_module, "state_ops", []) or []:
-        _v = getattr(_st, "initial", None)
-        if _v is None or isinstance(_v, str) and _v in ("", "0", "false"):
-            continue
-        try:
-            _iv = int(bool(_v)) if isinstance(_v, bool) else int(_v)
-        except (TypeError, ValueError):
-            _iv = 0
-        if _iv != 0:
-            return (f"kalyx k_design is zero-initialised only "
-                    f"(state '{getattr(_st, 'state_name', '?')}' initial={_v!r})")
     if len(getattr(spec_module, "rule_ops", []) or []) == 0:
         return "kalyx k_design needs at least one rule"
     regs = _reg_names(spec_module)
@@ -418,6 +404,42 @@ def _regs_cons(regs) -> str:
     return out
 
 
+def _init_nat(_st) -> int:
+    """The register's initial value as a nat (bool True -> 1, False -> 0)."""
+    v = getattr(_st, "initial", None)
+    if v is None:
+        return 0
+    if isinstance(v, bool):
+        return 1 if v else 0
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        if s in ("", "0", "false", "False"):
+            return 0
+        if s in ("true", "True"):
+            return 1
+        try:
+            return int(s)
+        except ValueError:
+            return 0
+    return 0
+
+
+def _k_init_expr(spec_module) -> str:
+    """`(fun n => …)` mapping each register name to its initial value."""
+    states = {getattr(s, "state_name", ""): _init_nat(s)
+              for s in (getattr(spec_module, "state_ops", []) or [])
+              if getattr(s, "state_name", "")}
+    nonzero = {r: v for r, v in states.items() if v != 0}
+    if not nonzero:
+        return "(fun _ => 0)"
+    out = "0"
+    for r, v in reversed(sorted(nonzero.items())):
+        out = f'(if String.eqb n "{r}" then {v} else {out})'
+    return f"(fun n => {out})"
+
+
 def generate(spec_module) -> str:
     """The kalyx design .v for `spec_module` (designs/ shape)."""
     name = getattr(spec_module, "name", "isir_design")
@@ -463,7 +485,7 @@ def generate(spec_module) -> str:
         "",
         f"Definition {name} : k_design :=",
         f"  {{| k_name := \"{name}\"; k_inputs := nil; k_width := {max(widths.values()) or 1}; "
-        f"k_regs := {_regs_cons(regs)}; k_init := (fun _ => 0);",
+        f"k_regs := {_regs_cons(regs)}; k_init := {_k_init_expr(spec_module)};",
         f"     k_body := desugar_action {name}_Rf empty_Sigma {name}_reg_name ({name}_rules W{_sname(_rule_names(spec_module)[0])}) |}}." if _rule_names(spec_module) else
         f"     k_body := desugar_action {name}_Rf empty_Sigma {name}_reg_name (tc_rules {name}_Rf empty_Sigma (fun _ => skip)) |}}.",
     ]
@@ -488,7 +510,7 @@ def _generate_low_level(spec_module, name, regs, widths, inputs) -> str:
         f"Definition {name} : k_design :=",
         f"  {{| k_name := \"{name}\"; k_inputs := {_inputs_cons(inputs)}; "
         f"k_width := {k_width}; k_regs := {_regs_cons(regs)}; "
-        f"k_init := (fun _ => 0);",
+        f"k_init := {_k_init_expr(spec_module)};",
         f"     k_body := {body} |}}.",
     ]) + "\n"
 

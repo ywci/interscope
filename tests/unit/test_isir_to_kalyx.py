@@ -283,13 +283,15 @@ def test_differential_memory_observation_status(monkeypatch):
     assert _memory_observation(plain) == "none"
 
 
-def test_kalyx_supported_rejects_nonzero_initial_values():
-    """Kalyx's Calyx emission has no init term: fail closed on initial != 0."""
-    from isir.lowering.isir_to_kalyx import kalyx_supported
+def test_kalyx_nonzero_initial_values_emitted():
+    """Non-zero initial state is supported and emitted into k_init."""
+    from isir.lowering.isir_to_kalyx import generate, kalyx_supported
     mod = _counter()
     assert kalyx_supported(mod) is None
     mod.state_ops[0].initial = 5
-    assert kalyx_supported(mod) is not None
+    assert kalyx_supported(mod) is None
+    line = [l for l in generate(mod).splitlines() if "k_init" in l][0]
+    assert 'String.eqb n "count"' in line and "then 5" in line
 
 
 def test_kalyx_compiles_new_operator_design(tmp_path):
