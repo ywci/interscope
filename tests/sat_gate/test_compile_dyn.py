@@ -172,10 +172,9 @@ def test_mul_wide_lowering():
             fixed[bits[i]] = bool(expected >> i & 1)
         unit = [[v if f else -v] for v, f in fixed.items()]
         assert dpll_sat(blaster.cnf.clauses + unit, vars_of(unit)) is not None
-        # wrong value (the old 8-bit-truncated result) must be UNSAT
-        wrong = expected & 0xFF if expected < 256 else (expected & 0xFF)
-        if wrong == expected:
-            continue
+        # wrong value must be UNSAT: (mul x 4) always has bits[1:0] == 0, so
+        # flipping the LSB is impossible for both the multiplier and the shift.
+        wrong = expected ^ 1
         bad = dict(fixed)
         for i in range(11):
             bad[bits[i]] = bool(wrong >> i & 1)

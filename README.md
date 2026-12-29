@@ -148,7 +148,7 @@ These global options apply to all commands (`compile`, `verify`, `sim`, etc.).
 
 | Command | Description |
 |---------|-------------|
-| `./run.sh --compile <file.isir>` | Compile an ISIR design to a backend. Defaults to `direct` (short-path RTL). Backends: `direct` (short-path RTL), `koika` (long-path RTL), `kalyx` (third Kōika→Calyx path via the verified Kalyx compiler; register-only subset, fail-closed), `acl2`, `assert`, `diff` (short-vs-long differential), `diff3` (direct vs koika vs kalyx three-path lockstep differential). |
+| `./run.sh --compile <file.isir>` | Compile an ISIR design to a backend. Defaults to `direct` (short-path RTL). Backends: `direct` (short-path RTL), `koika` (long-path RTL), `kalyx` (third Kōika→Calyx path via the verified [Kalyx](https://github.com/ywci/kalyx) compiler; register-only subset, fail-closed), `acl2`, `assert`, `diff` (short-vs-long differential), `diff3` (direct vs koika vs kalyx three-path lockstep differential). |
 | `./run.sh --verify <file.isir>` | Run proof obligations (theorem proving **or** model checking) on the design. |
 | `./run.sh --sim <file.isir>` | Compile to RTL and run Verilator simulation (produces a VCD trace). |
 | `./run.sh --lift <vcd_file>` | Lift a VCD trace to an abstract ISIR trace (YAML). |

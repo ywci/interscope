@@ -43,24 +43,75 @@ def build_symbolic_index_system(inv, transitions, mem_transitions, widths,
     mt_l = {k: (parse_sexpr(v) if isinstance(v, str) else v)
             for k, v in mem_transitions.items()}
 
-    terms: List[str] = []
-    for text in [inv_l] + list(tr_l.values()) + list(mt_l.values()):
-        for _mem, idx in _collect_mem_selects(text, memories):
-            s = sexpr_to_string(idx)
-            if s not in terms:
-                terms.append(s)
+    def cell(m, i):
+        return f"sx_{m}_{i}"
+
+    # Collect the raw (mem, idx) read pairs — INCLUDING nested mem_reads inside a
+    # computed index (e.g. `(add (mul (mem_read hset h) 16) k)`) — plus the write
+    # indices.  Resolve them in dependency order: a computed index depends on its
+    # nested read's term, so the nested read is assigned a cell first.
+    raw_reads = []
+
+    def _collect_reads(e):
+        if isinstance(e, list) and e:
+            if e[0] == "mem_read" and len(e) == 3 and e[1] in memories:
+                raw_reads.append((e[1], e[2]))
+            for a in e:
+                _collect_reads(a)
+
+    texts = [inv_l] + list(tr_l.values()) + list(mt_l.values())
+    for text in texts:
+        _collect_reads(text)
+    raw_writes = []
+    for text in texts:
         ws: List[str] = []
         _collect_write_indices(text, ws)
         for s in ws:
+            raw_writes.append(parse_sexpr(s))
+
+    terms: List[str] = []
+
+    def _proc_idx(e):
+        # Replace nested mem_reads with their cells; return None while a nested
+        # read is not yet present in ``terms``.
+        if isinstance(e, str):
+            return e
+        if isinstance(e, list) and e:
+            if e[0] == "mem_read" and len(e) == 3 and e[1] in memories:
+                s = sexpr_to_string(e[2])
+                if s in terms:
+                    return cell(e[1], terms.index(s))
+                return None
+            out = []
+            for a in e:
+                p = _proc_idx(a)
+                if p is None:
+                    return None
+                out.append(p)
+            return out
+        return e
+
+    pending = [(None, idx) for idx in raw_writes] + list(raw_reads)
+    processed = set()
+    changed = True
+    while changed:
+        changed = False
+        for _mem, idx in pending:
+            key = sexpr_to_string(idx)
+            if key in processed:
+                continue
+            p = _proc_idx(idx)
+            if p is None:
+                continue
+            s = sexpr_to_string(p)
             if s not in terms:
                 terms.append(s)
+            processed.add(key)
+            changed = True
 
     if not terms or len(terms) > max_terms:
         return None
     tparse = [parse_sexpr(t) for t in terms]
-
-    def cell(m, i):
-        return f"sx_{m}_{i}"
 
     def abs_expr(x):
         if isinstance(x, str):
@@ -68,7 +119,8 @@ def build_symbolic_index_system(inv, transitions, mem_transitions, widths,
         if not isinstance(x, list):
             return x
         if x and x[0] == "mem_read":
-            s = sexpr_to_string(x[2])
+            idx = abs_expr(x[2])  # recursively resolve nested reads in the index
+            s = sexpr_to_string(idx)
             if s not in terms:
                 raise ValueError("untracked mem_read index")
             return cell(x[1], terms.index(s))
@@ -84,10 +136,13 @@ def build_symbolic_index_system(inv, transitions, mem_transitions, widths,
                     if y[0] == "ite":
                         return ["ite", abs_expr(y[1]), walk(y[2]), walk(y[3])]
                     if y[0] == "mem_write":
-                        if isinstance(y[1], list):
-                            raise ValueError("nested mem_write")
+                        # Nested store chain: (store (store A i1 v1) i2 v2).
+                        # Recursively walk the base memory so
+                        #   select(store(A', i2, v2), t) = ite(t=i2, v2, select(A', t))
+                        # composes across the chain.
+                        base = walk(y[1]) if isinstance(y[1], list) else cell(m, i)
                         return ["ite", ["eq", y[2], tparse[i]],
-                                abs_expr(y[3]), cell(m, i)]
+                                abs_expr(y[3]), base]
                     if y[0] == "read" and len(y) == 2 and y[1] == m:
                         return cell(m, i)
                 return abs_expr(y)
@@ -121,6 +176,14 @@ def build_symbolic_index_system(inv, transitions, mem_transitions, widths,
                 break
         return t, c
 
+    def _mul_pow2(e):
+        """Return the power-of-two constant for ``(mul X 2^k)``, else None."""
+        if (isinstance(e, list) and len(e) == 3 and e[0] == "mul"
+                and isinstance(e[2], int) and e[2] > 0
+                and (e[2] & (e[2] - 1)) == 0):
+            return e[2]
+        return None
+
     def _distinct(t1, t2):
         """Distinct index terms -> no consistency constraint needed.
 
@@ -133,10 +196,20 @@ def build_symbolic_index_system(inv, transitions, mem_transitions, widths,
         """
         b1, c1 = _add_const(t1)
         b2, c2 = _add_const(t2)
-        if b1 != b2 or c1 == c2:
+        if c1 == c2:
             return False
-        wc = max(struct_width(t1, widths), struct_width(t2, widths))
-        return abs(c1 - c2) < (1 << wc)
+        if b1 == b2:
+            wc = max(struct_width(t1, widths), struct_width(t2, widths))
+            return abs(c1 - c2) < (1 << wc)
+        # Different bases, both ``(mul X 2^k)`` with the same 2^k and different
+        # constants: (X1*2^k + C1) != (X2*2^k + C2) since the low k bits differ.
+        p1 = _mul_pow2(b1)
+        p2 = _mul_pow2(b2)
+        if p1 is not None and p1 == p2:
+            k = p1.bit_length() - 1
+            if 0 <= c1 < p1 and 0 <= c2 < p1:
+                return True
+        return False
 
     cons = []
     for i in range(len(terms)):

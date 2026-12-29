@@ -386,16 +386,28 @@ def run_gate(spec_module, metrics: Optional[GateMetrics] = None,
                             break
                 except Exception:  # noqa: BLE001
                     pass
+            _sx_certified = False
+            _hier_certified = False
             if step_status == "sat" and memories and not _smt_inductive:
                 try:
                     from isir.verification.mc_smt import run_smt_mc
                     _mc = run_smt_mc(spec_module, getattr(prop, "prop_name", "?"))
                     if _mc and _mc.get("status") == "proved":
                         _cti_blocking = True
+                        # T3/DRAT-certify the quantified-induction proof.
+                        try:
+                            from isir.verification.sat_gate.quantified_induction import (
+                                certify_property,
+                            )
+                            _cert = certify_property(
+                                spec_module, getattr(prop, "prop_name", "?"))
+                            if _cert and _cert[0]:
+                                _sx_certified = True
+                                _hier_certified = True
+                        except Exception:  # noqa: BLE001
+                            pass
                 except Exception:  # noqa: BLE001
                     pass
-            _sx_certified = False
-            _hier_certified = False
             if _smt_inductive and memories:
                 try:
                     from isir.utils.expr import parse_sexpr as _psx

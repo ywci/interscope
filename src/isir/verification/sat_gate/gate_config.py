@@ -38,7 +38,7 @@ class GateConfig:
     symbolic_index_max_terms: int = 24
     cadical195_clause_limit: int = 600_000
     cadical195_hierarchical_clause_limit: int = 2_000_000
-    hierarchical_memory_cnf_enabled: bool = False
+    hierarchical_memory_cnf_enabled: bool = True
 
     def effective_enabled(self) -> bool:
         """The gate runs only when enabled and the kill switch is not tripped."""

@@ -228,6 +228,18 @@ def _lower_term_uncached(term: Union[str, int, List], blaster: BitBlaster,
             return [blaster.blast_ult(a, b)]
         return [blaster.blast_ult(b, a)]
     if op == "mul":
+        # Power-of-two multiply is a left shift: (mul x 2^k) == x << k.  Avoid
+        # the full O(wa*wb) multiplier for the common (mul (slice ...) 16) style.
+        for lhs, rhs in ((args[0], args[1]), (args[1], args[0])):
+            if (isinstance(rhs, int) and rhs > 0
+                    and (rhs & (rhs - 1)) == 0):
+                k = rhs.bit_length() - 1
+                x = lower_term(lhs, blaster, widths, name_map=name_map)
+                # result width = len(x) + k + 1 (matches bound_width = wa + wb);
+                # the top bit is always 0 since x < 2**len(x).  Use a distinct
+                # false literal per zero bit so downstream fixes stay independent.
+                return ([blaster.const_false() for _ in range(k)]
+                        + x + [blaster.const_false()])
         # wide multiply: result width = wa + wb
         a = lower_term(args[0], blaster, widths, name_map=name_map)
         b = lower_term(args[1], blaster, widths, name_map=name_map)
@@ -281,6 +293,35 @@ def _fold_pred(args: List, blaster: BitBlaster, widths: Dict[str, int],
 def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
                widths: Dict[str, int],
                name_map: Optional[Dict[str, str]] = None) -> int:
+    """Lower a predicate S-expression to a 1-bit var (memoized).
+
+    Shares the predicate-level structure (and/or/implies/eq/... gates) across
+    calls, like ``lower_term`` shares term-level subexpressions.  This matters
+    for memory-cell transitions where the same rule condition is inlined per
+    cell: without it the condition is re-gated for every cell.
+    """
+    global _LOWER_MEMO
+    if _LOWER_MEMO is not None and name_map is None:
+        key = None
+        try:
+            from isir.verification.sat_gate.function_inliner import sexpr_to_string
+            key = ("pred", sexpr_to_string(pred) if not isinstance(pred, str)
+                   else pred)
+            hit = _LOWER_MEMO.get(key)
+            if hit is not None:
+                return hit
+        except Exception:  # noqa: BLE001
+            key = None
+        out = _lower_pred_uncached(pred, blaster, widths, name_map=name_map)
+        if key is not None:
+            _LOWER_MEMO[key] = out
+        return out
+    return _lower_pred_uncached(pred, blaster, widths, name_map=name_map)
+
+
+def _lower_pred_uncached(pred: Union[str, bool, List], blaster: BitBlaster,
+                         widths: Dict[str, int],
+                         name_map: Optional[Dict[str, str]] = None) -> int:
     """Lower a predicate S-expression to a 1-bit var."""
     if isinstance(pred, str):
         pred = parse_sexpr(pred)
@@ -332,6 +373,39 @@ def lower_pred(pred: Union[str, bool, List], blaster: BitBlaster,
         blaster.gate_or(out, na, b)
         return out
     if op in ("eq", "neq"):
+        # Decompose (add (mul X 2^k) C) equalities: since C < 2^k, the wide
+        # add is just X in the high bits and C in the low k bits, so
+        #   (= (add (mul X1 2^k) C1) (add (mul X2 2^k) C2))  =  (= X1 X2) ∧ (= C1 C2)
+        #   (= (add (mul X  2^k) C ) Y)                       =  (= X (slice Y hi k)) ∧ (= C (slice Y k-1 0))
+        if op == "eq":
+            def _am(e):
+                if not (isinstance(e, list) and len(e) == 3
+                        and e[0] == "add"):
+                    return None
+                for _t, _c in ((e[1], e[2]), (e[2], e[1])):
+                    if (isinstance(_t, list) and _t and _t[0] == "mul"
+                            and isinstance(_t[2], int) and _t[2] > 0
+                            and (_t[2] & (_t[2] - 1)) == 0
+                            and isinstance(_c, int) and 0 <= _c < _t[2]):
+                        return (_t[1], _t[2].bit_length() - 1, _c)
+                return None
+            _a0 = _am(args[0])
+            _a1 = _am(args[1])
+            if _a0 is not None and _a1 is not None and _a0[1] == _a1[1]:
+                return lower_pred(
+                    ["and", ["eq", _a0[0], _a1[0]], ["eq", _a0[2], _a1[2]]],
+                    blaster, widths, name_map=name_map)
+            for _lhs, _rhs in ((args[0], args[1]), (args[1], args[0])):
+                _a = _am(_lhs)
+                if _a is not None:
+                    _X, _k, _C = _a
+                    _wY = struct_width(_rhs, widths)
+                    if _wY > _k:
+                        return lower_pred(
+                            ["and",
+                             ["eq", _X, ["slice", _rhs, _wY - 1, _k]],
+                             ["eq", _C, ["slice", _rhs, _k - 1, 0]]],
+                            blaster, widths, name_map=name_map)
         _wc = max(struct_width(args[0], widths), struct_width(args[1], widths))
         a = lower_term(args[0], blaster, widths, width=_wc, name_map=name_map)
         b = lower_term(args[1], blaster, widths, width=_wc, name_map=name_map)

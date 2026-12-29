@@ -223,3 +223,113 @@ def prove_spec_property(spec, prop_name, strengthening_names=None,
         return None
     return prove_inductive(spec, inv, strengthening, check_inputs,
                            prop_check_inputs, extra_widths)
+
+
+def _substitute(sexpr, mapping):
+    """Replace bare atoms in an S-expression (atom-for-atom substitution)."""
+    from isir.utils.expr import parse_sexpr
+    if isinstance(sexpr, str):
+        try:
+            p = parse_sexpr(sexpr)
+            if isinstance(p, list):
+                return _substitute(p, mapping)
+        except Exception:  # noqa: BLE001
+            pass
+        return mapping.get(sexpr, sexpr)
+    if isinstance(sexpr, list):
+        return [_substitute(x, mapping) for x in sexpr]
+    return sexpr
+
+
+def certify_property(spec, prop_name):
+    """T3/DRAT-certify a check-input property via quantified-induction.
+
+    Builds the instantiated strengthened invariant (property + the other
+    always-properties + auto-synthesized ownership/weakening lemmas), the
+    hierarchical symbolic-index system (small memories CNF + big memories
+    symbolic-index), and runs the T3 + dual-encoder certification.
+
+    Returns ``(certified, base_status, step_status)``, or ``None`` when the
+    property has no check inputs or the system cannot be built.
+    """
+    import itertools
+
+    from isir.verification.sat_gate.isir_bridge import (
+        always_operand, memories_of, memory_transitions_of, transitions_of,
+        widths_of,
+    )
+    from isir.verification.sat_gate.function_inliner import (
+        functions_of, inline_functions,
+    )
+    from isir.verification.sat_gate.symbolic_index import build_hierarchical_system
+    from isir.verification.sat_gate.memory_cnf import small_memories
+    from isir.verification.sat_gate.gate_runner import _certify_symbolic_system
+
+    inv = always_operand(spec, prop_name)
+    if inv is None:
+        return None
+    f = functions_of(spec)
+    widths = widths_of(spec)
+    memories = memories_of(spec)
+    tr = {k: inline_functions(v, f) for k, v in transitions_of(spec).items()}
+    mt = {k: inline_functions(v, f) for k, v in memory_transitions_of(spec).items()}
+    inv = inline_functions(inv, f)
+
+    strengthening = [inline_functions(always_operand(spec, n), f) for n in (
+        [p.prop_name for p in getattr(spec, "property_ops", []) or []
+         if p.prop_name != prop_name and always_operand(spec, p.prop_name) is not None])]
+    from isir.verification.sat_gate.template_candidates import (
+        ownership_exists_dual_candidates, strengthening_candidates,
+    )
+    for _c in (strengthening_candidates(inv, memories)
+               + ownership_exists_dual_candidates(inv, memories, widths)):
+        strengthening.append(_c)
+
+    trans_used = _inputs_in(list(tr.values()) + list(mt.values()), widths)
+    prop_used = _inputs_in([inv], widths)
+    strength_used = _inputs_in(strengthening, widths)
+    check_inputs = sorted((prop_used | strength_used) - trans_used)
+    prop_check_inputs = sorted(prop_used - trans_used)
+    if not prop_check_inputs:
+        return None
+
+    # Houdini-eliminate the strengthening to a minimal SMT-inductive set: the
+    # hierarchical T3 cert is the expensive step, and extra (holder-domain)
+    # lemmas can make the abstraction non-inductive even though the concrete is.
+    minimal = list(strengthening)
+    for i in range(len(minimal) - 1, -1, -1):
+        reduced = minimal[:i] + minimal[i + 1:]
+        b, st = prove_inductive(spec, inv, reduced, check_inputs,
+                                prop_check_inputs)
+        if b == "unsat" and st == "unsat":
+            minimal = reduced
+    strengthening = minimal
+
+    widths = dict(widths)
+    for c in prop_check_inputs:
+        widths[f"sk_{c}"] = widths[c]
+
+    line_terms, holder_terms = collect_write_terms(spec)
+    sk = {c: f"sk_{c}" for c in prop_check_inputs}
+    line_dom = [sk[c] for c in prop_check_inputs if widths[c] > 5] + line_terms
+    hold_dom = [sk[c] for c in prop_check_inputs if widths[c] <= 5] + holder_terms
+    conjuncts = []
+    for pred in (inv, *strengthening):
+        free = _free_inputs(pred, check_inputs)
+        domains = [(hold_dom if widths[c] <= 5 else line_dom) for c in free]
+        for combo in itertools.product(*domains):
+            conjuncts.append(_substitute(pred, {c: t for c, t in zip(free, combo)}))
+    inv_sexpr = ["and"] + conjuncts
+
+    mt_full = dict(mt)
+    for m in memories:
+        mt_full.setdefault(m, ["read", m])
+    small = small_memories(memories, 1024)
+    sx = build_hierarchical_system(inv_sexpr, tr, mt_full, widths, memories,
+                                   small, max_terms=200)
+    if sx is None:
+        return None
+    certified, _reused = _certify_symbolic_system(sx)
+    if certified:
+        return True, "unsat", "unsat"
+    return False, None, None
