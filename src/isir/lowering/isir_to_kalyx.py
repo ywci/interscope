@@ -112,6 +112,9 @@ def _low_width(expr, widths) -> int:
     op, args = expr[0], expr[1:]
     if op == "read" and args:
         return widths.get(args[0], 1)
+    if op == "var" and args:
+        n = args[0]
+        return widths.get(n[5:] if n.startswith("snap_") else n, 1)
     if op == "const":
         return max(1, int(args[0]).bit_length())
     if op in ("eq", "neq", "lt", "le", "lte", "gt", "ge", "gte"):
@@ -123,6 +126,8 @@ def _low_width(expr, widths) -> int:
     if op == "slice" and isinstance(args[1], int) and isinstance(args[2], int):
         return args[1] - args[2] + 1
     if op == "mul_full":
+        return _low_width(args[0], widths) + _low_width(args[1], widths)
+    if op == "concat" and len(args) >= 2:
         return _low_width(args[0], widths) + _low_width(args[1], widths)
     if op == "clamp":
         # (clamp mode a b): result width is the narrower operand (the bound),
@@ -167,6 +172,8 @@ def _low_expr(expr, regs, inputs, widths) -> str:
         if name in inputs:
             return f'KInput "{name}"'
         raise ValueError(f"unknown read target for kalyx: {name}")
+    if op == "var" and args:
+        return f'KVar "{args[0]}"'
     if op == "const":
         return f"KConst {int(args[0])}"
     if op in _BINOP_MAP:
@@ -206,6 +213,15 @@ def _low_expr(expr, regs, inputs, widths) -> str:
         mask = (1 << (hi - lo + 1)) - 1
         return (f'KBinop "and" (KBinop "lsr" ({value}) (KConst {lo})) '
                 f'(KConst {mask})')
+    if op == "concat" and len(args) >= 2:
+        # (concat high low low_width) == (high << low_width) | (low & mask).
+        hi = _low_expr(args[0], regs, inputs, widths)
+        lo = _low_expr(args[1], regs, inputs, widths)
+        lw = (int(args[2]) if len(args) >= 3 and isinstance(args[2], int)
+              else _low_width(args[1], widths))
+        mask = (1 << lw) - 1
+        return (f'KBinop "or" (KBinop "lsl" ({hi}) (KConst {lw})) '
+                f'(KBinop "and" ({lo}) (KConst {mask}))')
     if op in ("div", "mod"):
         # power-of-two div/mod only: div a 2^k -> a >> k, mod a 2^k -> a & (2^k-1).
         d = args[1]
@@ -250,7 +266,19 @@ def _low_expr(expr, regs, inputs, widths) -> str:
     raise ValueError(f"unsupported op for kalyx (low-level): {op}")
 
 
-def _low_action(action, regs, inputs, widths, functions=None) -> str:
+def _snapshot_reads(expr, regs):
+    """Rewrite `(read r)` to `(var "snap_r")` for registers (pre-state snapshot)."""
+    if isinstance(expr, str):
+        return expr
+    if not isinstance(expr, list) or not expr:
+        return expr
+    op, args = expr[0], expr[1:]
+    if op == "read" and args and args[0] in regs:
+        return ["var", "snap_" + args[0]]
+    return [op] + [_snapshot_reads(a, regs) for a in args]
+
+
+def _low_action(action, regs, inputs, widths, functions=None, snapshot=None) -> str:
     import re
     m = re.match(r"\(write\s+(\w+)\s+(.+)\)\s*$", action.strip())
     if not m:
@@ -260,12 +288,14 @@ def _low_action(action, regs, inputs, widths, functions=None) -> str:
     if functions:
         from isir.verification.sat_gate.function_inliner import inline_functions
         e = inline_functions(e, functions)
+    if snapshot:
+        e = _snapshot_reads(e, snapshot)
     return f'KWrite "{reg}" ({_low_expr(e, regs, inputs, widths)})'
 
 
-def _low_rule(rule, regs, inputs, widths, functions=None) -> str:
+def _low_rule(rule, regs, inputs, widths, functions=None, snapshot=None) -> str:
     """A single-rule low-level k_body (KWrite/KSeq under an optional KIf)."""
-    acts = [_low_action(a, regs, inputs, widths, functions)
+    acts = [_low_action(a, regs, inputs, widths, functions, snapshot)
             for a in getattr(rule, "actions", []) or []]
     body = "KSkip"
     for a in acts:
@@ -276,7 +306,26 @@ def _low_rule(rule, regs, inputs, widths, functions=None) -> str:
         if functions:
             from isir.verification.sat_gate.function_inliner import inline_functions
             c = inline_functions(c, functions)
+        if snapshot:
+            c = _snapshot_reads(c, snapshot)
         return f"KIf ({_low_expr(c, regs, inputs, widths)}) ({body}) KSkip"
+    return body
+
+
+def _low_body_multi(spec_module, regs, inputs, widths, functions) -> str:
+    """Multi-rule parallel-schedule body: snapshot every register to a local
+    wire, then emit rules in priority order so the last writer wins."""
+    from isir.utils.rule_order import ordered_rules
+    rules = ordered_rules(spec_module)
+    if len(rules) == 1:
+        return _low_rule(rules[0], regs, inputs, widths, functions)
+    parts = [f'KAssign "snap_{r}" (KRead "{r}")' for r in sorted(regs)]
+    for rule in rules:
+        parts.append(_low_rule(rule, regs, inputs, widths, functions,
+                               snapshot=set(regs)))
+    body = "KSkip"
+    for a in parts:
+        body = a if body == "KSkip" else f"KSeq ({body}) ({a})"
     return body
 
 
@@ -296,8 +345,8 @@ def kalyx_supported(spec_module) -> Optional[str]:
         if _iv != 0:
             return (f"kalyx k_design is zero-initialised only "
                     f"(state '{getattr(_st, 'state_name', '?')}' initial={_v!r})")
-    if len(getattr(spec_module, "rule_ops", []) or []) != 1:
-        return "kalyx k_design has a single k_action body (exactly one rule per design)"
+    if len(getattr(spec_module, "rule_ops", []) or []) == 0:
+        return "kalyx k_design needs at least one rule"
     regs = _reg_names(spec_module)
     widths = _widths(spec_module)
     inputs = {n for n, _ in _inputs(spec_module)}
@@ -307,25 +356,31 @@ def kalyx_supported(spec_module) -> Optional[str]:
     # arithmetic builtins (`min`/`max` -> `clamp`) before the low-level render.
     from isir.verification.sat_gate.function_inliner import functions_of, inline_functions
     fns = functions_of(spec_module)
+    if inputs:
+        # Input-bearing (low-level) path: validate the full multi-rule body
+        # (parallel schedule via pre-state snapshots, last writer wins).
+        try:
+            _low_body_multi(spec_module, regs, inputs, all_widths, fns)
+        except ValueError as e:
+            return str(e)
+        except Exception:
+            return "cannot build multi-rule low-level body"
+        return None
+    # Input-less (DSL) path: still exactly one rule.
+    if len(getattr(spec_module, "rule_ops", []) or []) != 1:
+        return "kalyx k_design has a single k_action body (exactly one rule per design)"
     for rule in getattr(spec_module, "rule_ops", []) or []:
         cond = getattr(rule, "condition", None)
         if cond and cond != "true":
             try:
-                if inputs:
-                    _low_expr(inline_functions(parse_sexpr(cond), fns),
-                              regs, inputs, all_widths)
-                else:
-                    _dsl(inline_functions(parse_sexpr(cond), fns), regs, widths)
+                _dsl(inline_functions(parse_sexpr(cond), fns), regs, widths)
             except ValueError as e:
                 return str(e)
             except Exception:
                 return f"cannot parse condition {cond!r}"
         for action in getattr(rule, "actions", []) or []:
             try:
-                if inputs:
-                    _low_action(action, regs, inputs, all_widths, fns)
-                else:
-                    _dsl(inline_functions(_write_value(action), fns), regs, widths)
+                _dsl(inline_functions(_write_value(action), fns), regs, widths)
             except ValueError as e:
                 return str(e)
             except Exception:
@@ -365,14 +420,14 @@ def _regs_cons(regs) -> str:
 
 def generate(spec_module) -> str:
     """The kalyx design .v for `spec_module` (designs/ shape)."""
-    if len(getattr(spec_module, "rule_ops", []) or []) != 1:
-        raise ValueError("kalyx supports exactly one rule per k_design")
     name = getattr(spec_module, "name", "isir_design")
     regs = sorted(_reg_names(spec_module))
     widths = _widths(spec_module)
     inputs = _inputs(spec_module)
     if inputs:
         return _generate_low_level(spec_module, name, regs, widths, inputs)
+    if len(getattr(spec_module, "rule_ops", []) or []) != 1:
+        raise ValueError("kalyx supports exactly one rule per k_design")
     sname = lambda n: _sname(n)  # noqa: E731
     lines = [
         f"(* Kalyx | Design generated from ISIR '{name}' by InterScope. *)",
@@ -417,13 +472,12 @@ def generate(spec_module) -> str:
 
 def _generate_low_level(spec_module, name, regs, widths, inputs) -> str:
     """The low-level k_design for an input-bearing design (KInput path)."""
-    rule = getattr(spec_module, "rule_ops", [])[0]
     input_names = {n for n, _ in inputs}
     all_widths = dict(widths)
     all_widths.update({n: w for n, w in inputs})
     from isir.verification.sat_gate.function_inliner import functions_of
     fns = functions_of(spec_module)
-    body = _low_rule(rule, regs, input_names, all_widths, fns)
+    body = _low_body_multi(spec_module, regs, input_names, all_widths, fns)
     k_width = max(list(widths.values()) + [w for _, w in inputs]) or 1
     return "\n".join([
         f"(* Kalyx | Design generated from ISIR '{name}' by InterScope. *)",

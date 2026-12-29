@@ -505,3 +505,36 @@ def test_low_level_not_render():
     t = _low_expr(["not", ["read", "a"]], regs, inputs, widths)
     assert t == 'KBinop "eq" (KInput "a") (KConst 0)'
     assert _low_width(["not", ["read", "a"]], widths) == 1
+
+
+def test_multi_rule_parallel_snapshot_staging():
+    from isir.lowering.isir_to_kalyx import generate, kalyx_supported
+    mod = isir.SpecModule(name="par")
+    mod.inputs.append(isir.Interface(name="in", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.state_ops.append(isir.SpecStateOp(state_name="y", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="r1", condition="true",
+        actions=["(write y (read x))"]))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="r2", condition="true",
+        actions=["(write x (read in))"]))
+    assert kalyx_supported(mod) is None
+    code = generate(mod)
+    # r1 must read the pre-state x (snapshot), not r2's new x.
+    assert 'KAssign "snap_x" (KRead "x")' in code
+    assert 'KWrite "y" (KVar "snap_x")' in code
+    assert 'KWrite "x" (KInput "in")' in code
+
+
+def test_low_level_concat_render():
+    from isir.lowering.isir_to_kalyx import _low_expr, _low_width
+    regs, inputs = {"r"}, {"a"}
+    widths = {"r": 8, "a": 8}
+    t = _low_expr(["concat", ["slice", ["read", "a"], 3, 0],
+                   ["slice", ["read", "a"], 3, 0], 4], regs, inputs, widths)
+    assert 'KBinop "or"' in t and 'KBinop "lsl"' in t and 'KConst 4' in t
+    assert 'KBinop "and"' in t
+    assert _low_width(["concat", ["read", "a"], ["read", "a"]], widths) == 16
