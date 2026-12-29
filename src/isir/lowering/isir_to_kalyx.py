@@ -128,6 +128,8 @@ def _low_width(expr, widths) -> int:
         # (clamp mode a b): result width is the narrower operand (the bound),
         # matching smt_encode._term_width.
         return min(_low_width(args[1], widths), _low_width(args[2], widths))
+    if op == "not" and len(args) == 1:
+        return 1
     if op == "ite":
         return max(_low_width(args[1], widths), _low_width(args[2], widths))
     return 1
@@ -231,6 +233,11 @@ def _low_expr(expr, regs, inputs, widths) -> str:
         mask = f'KSext 1 ({c})'
         return (f'KBinop "or" (KBinop "and" ({a_expr}) ({mask})) '
                 f'(KBinop "and" ({b_expr}) (KUnop "not" ({mask})))')
+    if op == "not" and len(args) == 1:
+        # ISIR `not` is boolean (evaluator: `not a` -> 0/1); Kalyx's KUnop "not"
+        # is a width-wide bitwise complement, so lower as `eq x 0` (1 iff x == 0).
+        return (f'KBinop "eq" ({_low_expr(args[0], regs, inputs, widths)}) '
+                f'(KConst 0)')
     if op == "ite":
         c = _low_expr(args[0], regs, inputs, widths)
         t = _low_expr(args[1], regs, inputs, widths)

@@ -496,3 +496,12 @@ def test_generate_inlines_functions_in_low_level_path():
     # generate() must inline the function to le/ge comparisons (not fail on `gelu`)
     code = generate(mod)
     assert 'KBinop "le"' in code and 'KBinop "ge"' in code
+
+
+def test_low_level_not_render():
+    from isir.lowering.isir_to_kalyx import _low_expr, _low_width
+    regs, inputs = {"r"}, {"a"}
+    widths = {"r": 8, "a": 8}
+    t = _low_expr(["not", ["read", "a"]], regs, inputs, widths)
+    assert t == 'KBinop "eq" (KInput "a") (KConst 0)'
+    assert _low_width(["not", ["read", "a"]], widths) == 1
