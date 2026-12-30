@@ -20,7 +20,7 @@ class EvolvingSpecDialect(Dialect):
 # Prompt-dict interchange format version (bump on schema changes).  Downstream
 # mirrors (e.g. Tessera) can check this to detect drift without importing the
 # dialect itself.
-PROMPT_FORMAT_VERSION = "1.0"
+PROMPT_FORMAT_VERSION = "1.1"
 
 
 class VerificationStatus(str, Enum):
@@ -187,6 +187,9 @@ class EvolvingItem:
 
     def to_prompt_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {"item": self.spec_item_id}
+        d["status"] = _v(self.verification_status)
+        if self.verification_round is not None:
+            d["round"] = self.verification_round
         if self.nl_anchor is not None:
             d["nl"] = self.nl_anchor
         if self.findings:
@@ -222,6 +225,7 @@ class EvolvingSpec:
     def to_prompt_dict(self) -> Dict[str, Any]:
         return {
             "format_version": PROMPT_FORMAT_VERSION,
+            "name": self.name,
             "module_header": {"round": self.verification_round},
             "items": [i.to_prompt_dict() for i in self.items],
         }

@@ -119,9 +119,12 @@ class TestPromptSerialization:
             ])
         spec = EvolvingSpec("fifo", items=[item])
         d = spec.to_prompt_dict()
-        assert d["format_version"] == "1.0"
+        assert d["format_version"] == "1.1"
+        assert d["name"] == "fifo"
         assert d["module_header"]["round"] == 7
         assert d["items"][0]["item"] == "rule_write"
+        assert d["items"][0]["status"] == "verified"
+        assert d["items"][0]["round"] == 7
         assert d["items"][0]["findings"][0]["evidence"] == "cex: write_ptr increments when full=1"
         assert d["items"][0]["findings"][0]["action"] == "repair_rtl"
         assert "from_item" not in d["items"][0]["findings"][0]
