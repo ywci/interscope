@@ -661,6 +661,47 @@ The existing entries are **complete Coq proofs** (not skeletons) and are applied
 
 ---
 
+## 🧬 Evolving Specification
+
+The *Evolving Specification* is an internal, LLM-consumable dialect layered over the spec
+dialect (it does not modify `SpecModule`). It tracks a **`pending` / `verified` lifecycle**
+per spec item, together with the evidence-derived **findings** that drive the next revision:
+
+- **`EvolvingItem`** — a spec element (`rule_write`, a property, …) with `verification_status`,
+  `verification_round`, optional `alternatives`/`partial_spec`/`nl_anchor`, and `findings`.
+  Lifecycle rule: `pending` ⇒ no findings and no round; `verified` ⇒ a round (and may carry findings).
+- **`Finding`** — an evidence-derived observation: `error_class`, `issue_attribution`
+  (e.g. `specification_omission`, `translation_ambiguity`, `rtl_implementation_error`),
+  `verification_mode`, `generation_action` (e.g. `re_translate`, `repair_rtl`, `add_lemma`),
+  an evidence note, an optional `rtl_anchor`, and related-item / provenance links.
+- **`RawEvidenceRecord`** — the evidence side (ref/hash, source, proof status, counterexample),
+  which `lowering/annotation.py` turns into findings.
+
+Key entry points (`src/isir/dialects/evolving_spec.py`, `src/isir/lowering/evolving.py`,
+`src/isir/lowering/feedback.py`):
+
+| function | purpose |
+|---|---|
+| `ast_to_evolving` | bridge parser-AST `Candidate`/`OneOf` uncertainty into pending items |
+| `confirmed_projection` | pending → confirmed spec (bodyless functions become deferred placeholders) |
+| `reset_round` | verified round *k* → pending round *k+1*, cascading through finding links |
+| `assemble_prompt` | the LLM-facing prompt for the next revision round |
+| `to_prompt_dict` / `to_prompt_yaml` | the prompt-dict interchange format |
+
+The prompt dict is the intended cross-tool interchange surface:
+
+```python
+{"format_version": "1.0", "module_header": {"round": 7}, "items": [{"item": "rule_write", "findings": [...]}]}
+```
+
+Findings in the prompt are **ordered by attribution priority and capped at 3** (see
+`ISSUE_ATTRIBUTION_PRIORITY` / `evict_findings`), and evidence refs/hashes are deliberately
+omitted. The dialect is currently an **internal** format (no CLI flag wires it), so downstream
+tools that mirror it should treat `format_version` as the drift check rather than importing the
+package.
+
+---
+
 ## 📄 License
 
 This project is licensed under the **MIT License** – see the [LICENSE](LICENSE) file for details.

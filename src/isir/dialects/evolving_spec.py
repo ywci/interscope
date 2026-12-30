@@ -17,6 +17,12 @@ class EvolvingSpecDialect(Dialect):
     name = "evolving_spec"
 
 
+# Prompt-dict interchange format version (bump on schema changes).  Downstream
+# mirrors (e.g. Tessera) can check this to detect drift without importing the
+# dialect itself.
+PROMPT_FORMAT_VERSION = "1.0"
+
+
 class VerificationStatus(str, Enum):
     PENDING = "pending"
     VERIFIED = "verified"
@@ -185,7 +191,7 @@ class EvolvingItem:
             d["nl"] = self.nl_anchor
         if self.findings:
             d["findings"] = [f.to_prompt_dict()
-                             for f in sorted(self.findings, key=Finding.sort_key)]
+                             for f in evict_findings(self.findings)]
         if self.alternatives:
             d["alternatives"] = list(self.alternatives)
         if self.partial_spec is not None:
@@ -215,6 +221,7 @@ class EvolvingSpec:
 
     def to_prompt_dict(self) -> Dict[str, Any]:
         return {
+            "format_version": PROMPT_FORMAT_VERSION,
             "module_header": {"round": self.verification_round},
             "items": [i.to_prompt_dict() for i in self.items],
         }
@@ -248,9 +255,7 @@ class RawEvidenceRecord:
 
 
 def evict_findings(findings: List[Finding], cap: int = 3) -> List[Finding]:
-    """Keep the highest-priority `cap` findings."""
-    if len(findings) <= cap:
-        return list(findings)
+    """Keep the highest-priority `cap` findings (always sorted by priority)."""
     return sorted(findings, key=Finding.sort_key)[:cap]
 
 

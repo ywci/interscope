@@ -71,6 +71,12 @@ class TestEviction:
         kept = evict_findings(fs, cap=1)
         assert kept[0].back_indexed_from is None
 
+    def test_prompt_dict_caps_findings_at_three(self):
+        fs = [self._f(IssueAttribution.UNDETERMINED, note=f"f{i}") for i in range(5)]
+        item = EvolvingItem("x", verification_status="verified", verification_round=1,
+                            findings=fs)
+        assert len(item.to_prompt_dict()["findings"]) == 3
+
 
 class TestConsistencyRules:
     def test_pending_requires_empty_findings(self):
@@ -113,6 +119,7 @@ class TestPromptSerialization:
             ])
         spec = EvolvingSpec("fifo", items=[item])
         d = spec.to_prompt_dict()
+        assert d["format_version"] == "1.0"
         assert d["module_header"]["round"] == 7
         assert d["items"][0]["item"] == "rule_write"
         assert d["items"][0]["findings"][0]["evidence"] == "cex: write_ptr increments when full=1"
