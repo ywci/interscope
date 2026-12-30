@@ -32,7 +32,8 @@ class TestAssemblePrompt:
     def test_orders_and_renders_instruction(self):
         p = assemble_prompt(_verified_spec())
         assert "Round 7" in p
-        assert "rule_write" in p
+        assert "spec: fifo" in p
+        assert "rule_write [verified, round 7]" in p
         assert "ignore writes when full" in p
         assert "repair the RTL" in p
         assert "fifo.v:42" in p

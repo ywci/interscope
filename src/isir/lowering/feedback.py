@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
-from isir.dialects.evolving_spec import EvolvingSpec, Finding, GenerationAction
+from isir.dialects.evolving_spec import (
+    EvolvingSpec, Finding, GenerationAction, evict_findings,
+)
 
 
 # "Generation action semantics": the explicit instruction per action.
@@ -30,16 +32,23 @@ def action_instruction(action: GenerationAction) -> str:
 
 def assemble_prompt(verified: EvolvingSpec) -> str:
     """Render the verified state as a generation prompt : items and
-    findings ordered by priority, each action rendered as an explicit instruction.
+    findings ordered by priority (capped at 3), each action rendered as an
+    explicit instruction.
     """
     lines: List[str] = [f"# Round {verified.verification_round} verification feedback"]
+    if verified.name:
+        lines.append(f"spec: {verified.name}")
     for item in verified.items:
-        lines.append(f"\n## {item.spec_item_id}")
+        header = f"\n## {item.spec_item_id} [{item.verification_status.value}"
+        if item.verification_round is not None:
+            header += f", round {item.verification_round}"
+        header += "]"
+        lines.append(header)
         if item.nl_anchor:
             lines.append(f"NL: {item.nl_anchor}")
         if item.alternatives:
             lines.append(f"Alternatives: {', '.join(map(str, item.alternatives))}")
-        for f in sorted(item.findings, key=Finding.sort_key):
+        for f in evict_findings(item.findings):
             lines.append(f"- [{f.issue_attribution.value}] {f.evidence_note}")
             lines.append(f"    ACTION: {action_instruction(f.generation_action)}")
             if f.rtl_anchor:
