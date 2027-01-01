@@ -97,7 +97,22 @@ def expr_to_smt(expr: Any, width: int, widths: Dict[str, int],
     if op == "write":
         raise ValueError("write is an action, not an expression")
 
-    if op in ("add", "sub", "and", "or", "xor", "shl", "shr", "lshift", "rshift"):
+    if op in ("and", "or", "xor"):
+        # N-ary bitwise: fold left at the max operand width (bitwise ops are
+        # associative, so a flat fold is correct).
+        table = {"and": "bvand", "or": "bvor", "xor": "bvxor"}
+        op_w = max((_expr_width(a, width, widths) for a in args), default=width)
+        parts = []
+        for a in args:
+            w = _expr_width(a, width, widths)
+            parts.append(_zero_extend(expr_to_smt(a, op_w, widths, decls, blackboxes),
+                                      op_w - w))
+        result = parts[0]
+        for p in parts[1:]:
+            result = f"({table[op]} {result} {p})"
+        return result
+
+    if op in ("add", "sub", "shl", "shr", "lshift", "rshift"):
         # Arithmetic wraps to the OPERAND width (the max of the operands), so
         # literals are encoded at that width, not the destination width.
         wa = _expr_width(args[0], width, widths)
@@ -109,8 +124,7 @@ def expr_to_smt(expr: Any, width: int, widths: Dict[str, int],
         # as a shift amount must be widened to the operand width).
         a = _zero_extend(a, op_w - wa)
         b = _zero_extend(b, op_w - wb)
-        table = {"add": "bvadd", "sub": "bvsub", "and": "bvand", "or": "bvor",
-                 "xor": "bvxor", "shl": "bvshl", "lshift": "bvshl",
+        table = {"add": "bvadd", "sub": "bvsub", "shl": "bvshl", "lshift": "bvshl",
                  "shr": "bvlshr", "rshift": "bvlshr"}
         return f"({table[op]} {a} {b})"
 

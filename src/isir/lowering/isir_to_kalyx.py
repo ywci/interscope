@@ -44,11 +44,14 @@ def _dsl(expr, regs, widths) -> str:
     if op == "sub":
         return f"({_dsl(args[0], regs, widths)} - {_dsl(args[1], regs, widths)})"
     if op == "and":
-        return f"({_dsl(args[0], regs, widths)} && {_dsl(args[1], regs, widths)})"
+        parts = [_dsl(a, regs, widths) for a in args]
+        return "(" + " && ".join(parts) + ")"
     if op == "or":
-        return f"({_dsl(args[0], regs, widths)} || {_dsl(args[1], regs, widths)})"
+        parts = [_dsl(a, regs, widths) for a in args]
+        return "(" + " || ".join(parts) + ")"
     if op == "xor":
-        return f"({_dsl(args[0], regs, widths)} ^ {_dsl(args[1], regs, widths)})"
+        parts = [_dsl(a, regs, widths) for a in args]
+        return "(" + " ^ ".join(parts) + ")"
     if op == "eq":
         return f"({_dsl(args[0], regs, widths)} == {_dsl(args[1], regs, widths)})"
     if op == "neq":

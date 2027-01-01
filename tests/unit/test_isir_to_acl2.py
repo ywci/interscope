@@ -17,6 +17,13 @@ from isir.dialects import isir, acl2
 from isir.lowering import isir_to_acl2
 
 
+def test_nary_and_folds():
+    from isir.lowering.isir_to_acl2 import _expr_to_acl2
+    out = _expr_to_acl2(["and", "a", "b", "c"], {}, [], ["a", "b", "c"],
+                        input_types={"a": "bool", "b": "bool", "c": "bool"})
+    assert out == "(and (and a b) c)"
+
+
 def create_basic_spec_module():
     """Return a SpecModule with two registers, one memory, three rules, and a property."""
     state_ops = [
@@ -594,4 +601,3 @@ class TestOperatorCoverage:
         out = isir_to_acl2._action_to_acl2_update(
             parse_sexpr("(mem_write m a 5)"), {"x": 0}, ["m"], ["a"])
         assert "(update-nth 0 (update-nth a 5 (nth 0 mem)) mem)" in out
-

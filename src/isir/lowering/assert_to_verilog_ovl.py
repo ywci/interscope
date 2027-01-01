@@ -46,13 +46,13 @@ def _ovl_expr(expr_str: str) -> str:
             return f"({a} {vop} {b})"
 
         elif op == 'and':
-            if len(args) != 2: raise ExprError("and expects 2 arguments")
-            a = _convert(args[0]); b = _convert(args[1])
-            return f"({a} && {b})"
+            if len(args) < 2: raise ExprError("and expects at least 2 arguments")
+            parts = [_convert(a) for a in args]
+            return "(" + " && ".join(parts) + ")"
         elif op == 'or':
-            if len(args) != 2: raise ExprError("or expects 2 arguments")
-            a = _convert(args[0]); b = _convert(args[1])
-            return f"({a} || {b})"
+            if len(args) < 2: raise ExprError("or expects at least 2 arguments")
+            parts = [_convert(a) for a in args]
+            return "(" + " || ".join(parts) + ")"
         elif op == 'not':
             if len(args) != 1: raise ExprError("not expects 1 argument")
             return f"!{_convert(args[0])}"

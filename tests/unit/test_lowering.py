@@ -166,6 +166,14 @@ def test_assert_to_sva_cover_reachability():
     assert "cover (reachability)" in sva_code
 
 
+def test_assert_to_vhdl_and_ovl_nary_and():
+    """N-ary and/or folds over every argument in the VHDL and OVL backends."""
+    from isir.lowering.assert_to_vhdl import _vhdl_expr
+    from isir.lowering.assert_to_verilog_ovl import _ovl_expr
+    assert _vhdl_expr(["and", "a", "b", "c"], "property") == "(a and b and c)"
+    assert _ovl_expr("(and a b c)") == "(a && b && c)"
+
+
 def test_assert_to_sva_variadic_and_or():
     """An N-ary `and`/`or` folds over every argument (no truncation)."""
     spec_mod = isir.SpecModule(name="test", clocks=[], resets=[])

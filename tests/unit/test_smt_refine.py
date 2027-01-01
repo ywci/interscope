@@ -40,6 +40,13 @@ class TestEncoder:
         term = expr_to_smt(parse_sexpr("(ge (add x y) 256)"), 8, WIDTHS, decls)
         assert "zero_extend" in term and "256" in term
 
+    def test_nary_and_or_folds(self):
+        decls = set()
+        term = expr_to_smt(parse_sexpr("(and x y a)"), 8, WIDTHS, decls)
+        assert term == "(bvand (bvand x y) a)"
+        term = expr_to_smt(parse_sexpr("(or x y a)"), 8, WIDTHS, decls)
+        assert term == "(bvor (bvor x y) a)"
+
     def test_smt_eval_matches(self):
         e = parse_sexpr("(add a b)")
         assert smt_eval(e, 8, WIDTHS, {"a": 250, "b": 10}) == 4  # wraps mod 256

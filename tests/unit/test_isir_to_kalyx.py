@@ -143,6 +143,13 @@ def test_bitwise_ops_render_with_koika_dsl_tokens():
     assert _dsl(["xor", ["read", "a"], ["read", "b"]], regs, widths) == "(read0(Ka) ^ read0(Kb))"
 
 
+def test_nary_boolean_ops_render():
+    from isir.lowering.isir_to_kalyx import _dsl
+    regs, widths = {"a", "b", "c"}, {"a": 8, "b": 8, "c": 8}
+    assert _dsl(["and", ["read", "a"], ["read", "b"], ["read", "c"]], regs, widths) == "(read0(Ka) && read0(Kb) && read0(Kc))"
+    assert _dsl(["or", ["read", "a"], ["read", "b"], ["read", "c"]], regs, widths) == "(read0(Ka) || read0(Kb) || read0(Kc))"
+
+
 def test_comparison_ops_render():
     from isir.lowering.isir_to_kalyx import _dsl
     regs, widths = {"a", "b"}, {"a": 8, "b": 8}

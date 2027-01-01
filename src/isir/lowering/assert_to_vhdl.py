@@ -47,19 +47,17 @@ def _vhdl_expr(expr: Union[str, List, int, bool],
         vhdl_op = {'add': '+', 'sub': '-', 'mul': '*', 'div': '/', 'mod': 'mod'}[op]
         return f"({a} {vhdl_op} {b})"
 
-    # Logical operators
+    # Logical operators (variadic — N-ary and/or folds over every argument).
     elif op == 'and':
-        if len(args) != 2:
-            raise ValueError("and expects 2 arguments")
-        a = _vhdl_expr(args[0], context)
-        b = _vhdl_expr(args[1], context)
-        return f"({a} and {b})"
+        if len(args) < 2:
+            raise ValueError("and expects at least 2 arguments")
+        parts = [_vhdl_expr(a, context) for a in args]
+        return "(" + " and ".join(parts) + ")"
     elif op == 'or':
-        if len(args) != 2:
-            raise ValueError("or expects 2 arguments")
-        a = _vhdl_expr(args[0], context)
-        b = _vhdl_expr(args[1], context)
-        return f"({a} or {b})"
+        if len(args) < 2:
+            raise ValueError("or expects at least 2 arguments")
+        parts = [_vhdl_expr(a, context) for a in args]
+        return "(" + " or ".join(parts) + ")"
     elif op == 'not':
         if len(args) != 1:
             raise ValueError("not expects 1 argument")

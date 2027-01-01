@@ -261,17 +261,23 @@ def _expr_to_acl2(expr: Any,
         width = _expr_to_acl2(args[2], state_indices, memory_names, inputs, widths, state_types, input_types, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var)
         return f"(+ (mod {low} (expt 2 {width})) (* {high} (expt 2 {width})))"
 
-    # Logical operators
+    # Logical operators (variadic — N-ary and/or/xor folds over every argument).
     elif op in ('and', 'or', 'xor'):
-        if len(args) != 2:
-            raise ExprError(f"{op} expects 2 arguments")
-        a = _expr_to_acl2(args[0], state_indices, memory_names, inputs, widths, state_types, input_types, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var)
-        b = _expr_to_acl2(args[1], state_indices, memory_names, inputs, widths, state_types, input_types, state_var, function_info, local_names, trace_stepn, trace_ct, mem_var)
+        if len(args) < 2:
+            raise ExprError(f"{op} expects at least 2 arguments")
+        parts = [_expr_to_acl2(a, state_indices, memory_names, inputs, widths,
+                               state_types, input_types, state_var, function_info,
+                               local_names, trace_stepn, trace_ct, mem_var)
+                 for a in args]
         # logical for boolean operands (conditions), bitwise for bits<N> data.
-        if (_type_of_expr(args[0], state_types, input_types) == "bool" and
-                _type_of_expr(args[1], state_types, input_types) == "bool"):
-            return f"({op} {a} {b})"
-        return f"({'logand' if op == 'and' else 'logior' if op == 'or' else 'logxor'} {a} {b})"
+        all_bool = all(_type_of_expr(a, state_types, input_types) == "bool"
+                       for a in args)
+        fn = op if all_bool else ('logand' if op == 'and'
+                                  else 'logior' if op == 'or' else 'logxor')
+        result = parts[0]
+        for p in parts[1:]:
+            result = f"({fn} {result} {p})"
+        return result
     elif op == 'not':
         if len(args) != 1:
             raise ExprError("not expects 1 argument")
