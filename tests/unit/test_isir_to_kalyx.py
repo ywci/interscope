@@ -540,3 +540,19 @@ def test_low_level_concat_render():
     assert 'KBinop "or"' in t and 'KBinop "lsl"' in t and 'KConst 4' in t
     assert 'KBinop "and"' in t
     assert _low_width(["concat", ["read", "a"], ["read", "a"]], widths) == 16
+
+
+def test_compile_kalyx_new_features_end_to_end(tmp_path):
+    import pytest
+    if _kalyx_binary() is None:
+        pytest.skip("kalyx binary not built")
+    from isir.cli.compile import _compile_kalyx
+    mod = isir.SpecModule(name="newops")
+    mod.inputs.append(isir.Interface(name="a", direction="input", data_type="bits<8>"))
+    mod.state_ops.append(isir.SpecStateOp(state_name="r", kind="register",
+                                          data_type="bits<8>", initial=0))
+    mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="step", condition="(not (eq (read a) 0))",
+        actions=["(write r (min (max (slice (read a) 7 4) 0) 15))"]))
+    res = _compile_kalyx(mod, tmp_path, None)
+    assert res[0].success, res[0].error_message

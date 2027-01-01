@@ -43,6 +43,16 @@ class AssertionDiagnostic:
 
 _ASSERTION_DIAGNOSTICS: List[AssertionDiagnostic] = []
 
+# Internal register used to encode bit-exact bounded liveness.  Yosys' SVA
+# frontend accepts only *immediate* cover/assert/assume (no ``##`` delay, no
+# clocking ``@``, no ``|->``) and ``write_smt2`` (the SymbiYosys BMC engine)
+# only emits ``assert``/``assume`` — ``cover`` is silently dropped.  So
+# `eventually P within N` is lowered to ``assert !(P && <counter> <= N)``:
+# a BMC counterexample to that assertion is exactly a witness that P holds
+# within N cycles.  ``<counter>`` is a saturating, reset-free cycle counter
+# initialised to 0.
+_LIVENESS_COUNTER = "__isir_liveness_cycle"
+
 
 def get_assertion_diagnostics() -> List[AssertionDiagnostic]:
     return list(_ASSERTION_DIAGNOSTICS)
@@ -280,15 +290,17 @@ def _sva_expr(expr: Union[str, List, int, bool],
         sv_op = {'add': '+', 'sub': '-', 'mul': '*', 'div': '/', 'mod': '%'}[op]
         return f"({a} {sv_op} {b})"
 
-    # Logical
+    # Logical (variadic — an N-ary and/or folds over every argument).
     elif op == 'and':
-        a = _sva_expr(args[0], signal_widths, temp)
-        b = _sva_expr(args[1], signal_widths, temp)
-        return f"({a} && {b})"
+        parts = [_sva_expr(a, signal_widths, temp) for a in args]
+        if not parts:
+            return "1'b1"
+        return "(" + " && ".join(parts) + ")"
     elif op == 'or':
-        a = _sva_expr(args[0], signal_widths, temp)
-        b = _sva_expr(args[1], signal_widths, temp)
-        return f"({a} || {b})"
+        parts = [_sva_expr(a, signal_widths, temp) for a in args]
+        if not parts:
+            return "1'b0"
+        return "(" + " || ".join(parts) + ")"
     elif op == 'not':
         a = _sva_expr(args[0], signal_widths, temp)
         return f"!{a}"
@@ -395,6 +407,8 @@ def convert(assert_module: asserts.AssertModule,
     """
     mod_clock = assert_module.clock
     mod_reset = assert_module.reset
+    clock_name = _sanitize_signal_name(mod_clock.clock_name) if mod_clock else "clk"
+    edge = mod_clock.edge if mod_clock else "posedge"
 
     signals = _collect_signals_robust(assert_module)
 
@@ -466,8 +480,27 @@ def convert(assert_module: asserts.AssertModule,
     temp = TempWireCollector()
     _ASSERTION_DIAGNOSTICS.clear()
 
+    # Bounded-liveness properties lower to `assert !(P && counter <= N)`, so
+    # we emit one shared saturating counter sized for the largest bound.
+    liveness_bounds = [int(p.bound) for p in assert_module.properties
+                       if p.kind == "eventually" and p.operand
+                       and p.bound is not None]
+    max_bound = max(liveness_bounds) if liveness_bounds else None
+
+    # Reset-active condition (used to gate the cycle counter and the checks).
+    rst_expr = None
+    if mod_reset:
+        try:
+            rst_expr = _sva_expr(mod_reset.reset_condition, widths, temp)
+        except Exception:
+            rst_expr = _sanitize_signal_name(mod_reset.reset_condition)
+        if reset_inverted:
+            rst_expr = f"!{rst_expr}"
+
     def _try_append_assertion(comment: str, cond_expr: str, note: str = "",
-                              kind: str = "assert") -> None:
+                              kind: str = "assert",
+                              guard: Optional[str] = None,
+                              negate: bool = False) -> None:
         try:
             cond = _sva_expr(cond_expr, widths, temp)
         except ValueError as e:
@@ -476,6 +509,10 @@ def convert(assert_module: asserts.AssertModule,
                 design=getattr(assert_module, "name", ""),
                 item=_diag_item(comment), reason=str(e)))
             return
+        if guard is not None:
+            cond = f"({cond}) && {guard}"
+        if negate:
+            cond = f"!({cond})"
         assertions.append((kind, comment, cond, note))
 
     for a in assert_module.assumptions:
@@ -487,15 +524,28 @@ def convert(assert_module: asserts.AssertModule,
     for p in assert_module.properties:
         if p.kind == "always" and p.operand:
             _try_append_assertion(_label_comment(p), p.operand)
+        elif p.kind == "eventually" and p.operand and p.bound is not None:
+            # Bounded liveness (`eventually P within N`) is reachability: it is
+            # checked by asserting its negation (`assert !(P && counter <= N)`).
+            # A BMC counterexample to that assertion is the witness that P holds
+            # within N cycles.
+            bound = int(p.bound)
+            _try_append_assertion(_label_comment(p), p.operand,
+                                  "bounded liveness (reachability)", kind="assert",
+                                  guard=f"({_LIVENESS_COUNTER} <= {bound})",
+                                  negate=True)
         else:
             logger.warning(
                 "Temporal property '%s' (kind=%s) not supported in procedural mode; skipping.",
                 getattr(p, 'label', '?'),
                 p.kind,
-)
+            )
 
     for cv in assert_module.covers:
-        _try_append_assertion(_label_comment(cv), cv.condition, "cover", kind="cover")
+        # Unbounded reachability: `cover P` is lowered to `assert !P` (a BMC
+        # counterexample is the witness that P is reachable).
+        _try_append_assertion(_label_comment(cv), cv.condition,
+                              "cover (reachability)", kind="assert", negate=True)
 
     if temp.wires:
         lines.append("  // Internal wires for non‑signal slice expressions")
@@ -506,10 +556,19 @@ def convert(assert_module: asserts.AssertModule,
             lines.append(assign)
         lines.append("")
 
-    if assertions:
-        clock_name = _sanitize_signal_name(mod_clock.clock_name) if mod_clock else "clk"
-        edge = mod_clock.edge if mod_clock else "posedge"
+    if max_bound is not None:
+        counter_w = max(1, (max_bound + 1).bit_length())
+        lines.append("  // Bounded-liveness cycle counter (counts non-reset cycles).")
+        lines.append(f"  reg [{counter_w - 1}:0] {_LIVENESS_COUNTER};")
+        lines.append(f"  initial {_LIVENESS_COUNTER} = 0;")
+        active = f"!({rst_expr})" if rst_expr is not None else "1'b1"
+        lines.append(f"  always @({edge} {clock_name}) begin")
+        lines.append(f"    if ({active} && {_LIVENESS_COUNTER} <= {max_bound})")
+        lines.append(f"      {_LIVENESS_COUNTER} <= {_LIVENESS_COUNTER} + 1'b1;")
+        lines.append("  end")
+        lines.append("")
 
+    if assertions:
         # Assumptions (environment constraints) are emitted at the module level
         # as immediate `assume` ($assume cells), so the model checker actually
         # constrains the free inputs.  Assertions/covers stay inside the clocked
@@ -524,12 +583,6 @@ def convert(assert_module: asserts.AssertModule,
         if checks:
             lines.append(f"  always @({edge} {clock_name}) begin")
             if mod_reset:
-                try:
-                    rst_expr = _sva_expr(mod_reset.reset_condition, widths, temp)
-                except Exception:
-                    rst_expr = _sanitize_signal_name(mod_reset.reset_condition)
-                if reset_inverted:
-                    rst_expr = f"!{rst_expr}"
                 lines.append(f"    if ({rst_expr}) begin")
                 lines.append(f"      // reset active – no assertion check")
                 lines.append(f"    end else begin")
@@ -617,6 +670,8 @@ def convert_inline(assert_module: asserts.AssertModule,
 
     mod_clock = assert_module.clock
     mod_reset = assert_module.reset
+    clock_name = _sanitize_signal_name(mod_clock.clock_name) if mod_clock else "clk"
+    edge = mod_clock.edge if mod_clock else "posedge"
     signals = _collect_signals_robust(assert_module)
     if signal_widths is None:
         signal_widths = {}
@@ -626,8 +681,15 @@ def convert_inline(assert_module: asserts.AssertModule,
     assertions = []
     _ASSERTION_DIAGNOSTICS.clear()
 
+    liveness_bounds = [int(p.bound) for p in assert_module.properties
+                       if p.kind == "eventually" and p.operand
+                       and p.bound is not None]
+    max_bound = max(liveness_bounds) if liveness_bounds else None
+
     def _try_append(comment: str, cond_expr: str, note: str = "",
-                    kind: str = "assert") -> None:
+                    kind: str = "assert",
+                    guard: Optional[str] = None,
+                    negate: bool = False) -> None:
         try:
             cond = _sva_expr(cond_expr, widths, temp)
         except ValueError as e:
@@ -636,6 +698,10 @@ def convert_inline(assert_module: asserts.AssertModule,
                 design=getattr(assert_module, "name", ""),
                 item=_diag_item(comment), reason=str(e)))
             return
+        if guard is not None:
+            cond = f"({cond}) && {guard}"
+        if negate:
+            cond = f"!({cond})"
         line = f"{comment}{kind} ({cond});"
         if note:
             line += f"  // {note}"
@@ -652,14 +718,36 @@ def convert_inline(assert_module: asserts.AssertModule,
         for p in assert_module.properties:
             if p.kind == "always" and p.operand:
                 _try_append(_label_comment(p), p.operand)
+            elif p.kind == "eventually" and p.operand and p.bound is not None:
+                # Reachability via negation: a counterexample to
+                # `assert !(P && counter <= N)` is a witness that P holds
+                # within N cycles.
+                bound = int(p.bound)
+                _try_append(_label_comment(p), p.operand,
+                            "bounded liveness (reachability)", kind="assert",
+                            guard=f"({_LIVENESS_COUNTER} <= {bound})",
+                            negate=True)
             else:
                 logger.warning(
                     "Temporal property '%s' (kind=%s) not supported; skipping.",
                     getattr(p, 'label', '?'),
                     p.kind,
-)
+                )
         for cv in assert_module.covers:
-            _try_append(_label_comment(cv), cv.condition, "cover", kind="cover")
+            # Unbounded reachability via negation.
+            _try_append(_label_comment(cv), cv.condition, "cover (reachability)",
+                        kind="assert", negate=True)
+
+        # Reset-active condition (gates the counter and the checks); computed
+        # after _DIRECT_MODE/_SIGNAL_MAP are in place.
+        rst_expr = None
+        if mod_reset:
+            try:
+                rst_expr = _sva_expr(mod_reset.reset_condition, widths, temp)
+            except Exception:
+                rst_expr = _sanitize_signal_name(mod_reset.reset_condition)
+            if reset_inverted:
+                rst_expr = f"!{rst_expr}"
 
         lines = []
         if temp.wires:
@@ -671,17 +759,21 @@ def convert_inline(assert_module: asserts.AssertModule,
                 lines.append(assign)
             lines.append("")
 
+        if max_bound is not None:
+            counter_w = max(1, (max_bound + 1).bit_length())
+            lines.append("  // Bounded-liveness cycle counter (counts non-reset cycles).")
+            lines.append(f"  reg [{counter_w - 1}:0] {_LIVENESS_COUNTER};")
+            lines.append(f"  initial {_LIVENESS_COUNTER} = 0;")
+            active = f"!({rst_expr})" if rst_expr is not None else "1'b1"
+            lines.append(f"  always @({edge} {clock_name}) begin")
+            lines.append(f"    if ({active} && {_LIVENESS_COUNTER} <= {max_bound})")
+            lines.append(f"      {_LIVENESS_COUNTER} <= {_LIVENESS_COUNTER} + 1'b1;")
+            lines.append("  end")
+            lines.append("")
+
         if assertions:
-            clock_name = _sanitize_signal_name(mod_clock.clock_name) if mod_clock else "clk"
-            edge = mod_clock.edge if mod_clock else "posedge"
             lines.append(f"  always @({edge} {clock_name}) begin")
             if mod_reset:
-                try:
-                    rst_expr = _sva_expr(mod_reset.reset_condition, widths, temp)
-                except Exception:
-                    rst_expr = _sanitize_signal_name(mod_reset.reset_condition)
-                if reset_inverted:
-                    rst_expr = f"!{rst_expr}"
                 lines.append(f"    if ({rst_expr}) begin")
                 lines.append("      // reset active – no assertion check")
                 lines.append("    end else begin")

@@ -982,7 +982,8 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
             result = f"(! {_coq_bits_expr(args[0], reg_widths, op_width)})"
             return f"zeroExtend({result}, {current_width})" if op_width < current_width else result
         sym = '^' if op == 'xor' else ('&&' if op in ('and', 'band', 'land') else '||')
-        result = f"({_coq_bits_expr(args[0], reg_widths, op_width)} {sym} {_coq_bits_expr(args[1], reg_widths, op_width)})"
+        parts = [_coq_bits_expr(a, reg_widths, op_width) for a in args]
+        result = "(" + f" {sym} ".join(parts) + ")"
         return f"zeroExtend({result}, {current_width})" if op_width < current_width else result
         
     elif op in ('eq', 'neq', 'gt', 'lt', 'gte', 'lte', 'le', 'ge'):

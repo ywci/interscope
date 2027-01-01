@@ -685,7 +685,7 @@ def run_houdini_ic3(transitions: Dict[str, str], widths: Dict[str, int],
         for c in candidates:
             try:
                 r = check_local_relative_induction(c, [frame], transitions,
-                                                   widths, use_cache=False)
+                                                   widths, use_cache=True)
                 if r.status == "unsat":
                     new_lemmas.append(c)
             except Exception:

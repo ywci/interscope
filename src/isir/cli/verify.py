@@ -1205,7 +1205,32 @@ def verify_spec(args: argparse.Namespace) -> int:
                 p for p in assert_mod_full.properties
                 if getattr(p, 'label', None) == prop
             ]
-            if not assert_mod.always_checks and not assert_mod.properties:
+            assert_mod.covers = [
+                c for c in assert_mod_full.covers
+                if getattr(c, 'label', None) == prop
+            ]
+            # Bounded liveness (`eventually`) is lowered to
+            # `assert !(P && counter <= N)`, so a counterexample (disproved)
+            # is the *witness* that P is reachable within N — the verdict is
+            # inverted relative to a safety assertion.  Unbounded `cover`
+            # directives are lowered to `assert !P` and invert the same way.
+            is_liveness = any(
+                getattr(p, 'kind', None) == 'eventually'
+                for p in assert_mod.properties
+            )
+            is_cover = bool(assert_mod.covers)
+            is_reachability = is_liveness or is_cover
+            if is_reachability:
+                # Reachability needs free inputs constrained only by the
+                # environment `assume`s (e.g. legal_action).  The drive_*
+                # heuristic that forces inputs high is a safety anti-vacuity
+                # device and would over-constrain the environment (potentially
+                # making it UNSAT), so drop it for liveness obligations.
+                assert_mod.assumptions = [
+                    a for a in assert_mod.assumptions
+                    if not str(getattr(a, 'label', '')).startswith('drive_')
+                ]
+            if not assert_mod.always_checks and not assert_mod.properties and not assert_mod.covers:
                 # Non-vacuity guard: nothing was lowered for this property, so
                 # an "all properties hold" result would be vacuous.
                 logger.error(f"No lowered assertion for '{prop}' — refusing a vacuous PASS.")
@@ -1234,7 +1259,11 @@ def verify_spec(args: argparse.Namespace) -> int:
                 rtl_str = _inject_inline_assertions_str(
                     base_rtl_content, assert_mod, signal_widths, signal_map, reset_inverted
 )
-                rtl_str = _force_inputs_rtl_str(rtl_str, spec_module)
+                # Reachability (liveness/cover) needs free inputs constrained
+                # only by the environment `assume`s; forcing inputs high here
+                # would over-constrain the environment (often to UNSAT).
+                if not is_reachability:
+                    rtl_str = _force_inputs_rtl_str(rtl_str, spec_module)
                 prop_rtl = mc_dir / "rtl" / f"{design_name}_{prop}.v"
                 prop_rtl.write_text(rtl_str, encoding="utf-8")
                 mc_prover = _configured_mc_prover(config)
@@ -1261,7 +1290,40 @@ def verify_spec(args: argparse.Namespace) -> int:
 ))
                 continue
 
-            if mc_result.get("success"):
+            if is_reachability:
+                # Inverted verdict: a counterexample to the negated reachability
+                # assertion is the witness that P IS reachable.
+                mc_status = mc_result.get("status")
+                if mc_status == "disproved":
+                    logger.info(f"  PASS: {prop} (model checking; reachable)")
+                    _safe_register_mc_evidence(spec_module, prop, mc_result)
+                    results.append(ProofObligationResult(
+                        property=prop,
+                        status=Status.PASS,
+                        backend="model_checking",
+                        details={"engine": mc_result.get("details", {}).get("engine", "bmc"),
+                                 "reachability": True},
+                        duration=mc_result.get("duration")
+))
+                elif mc_status == "proved":
+                    logger.error(f"  FAIL: {prop} (model checking; not reachable)")
+                    results.append(ProofObligationResult(
+                        property=prop,
+                        status=Status.FAIL,
+                        backend="model_checking",
+                        error_message="goal not reachable",
+                        duration=mc_result.get("duration")
+))
+                else:
+                    logger.error(f"  ERROR: {prop} (model checking inconclusive): {mc_result.get('error')}")
+                    results.append(ProofObligationResult(
+                        property=prop,
+                        status=Status.ERROR,
+                        backend="model_checking",
+                        error_message=mc_result.get("error"),
+                        duration=mc_result.get("duration")
+))
+            elif mc_result.get("success"):
                 # Non-vacuity guard: if the long-path lowering dropped rules or
                 # ops, this PASS is for a REDUCED design — never report PASS.
                 from isir.lowering.rtl_differential import _long_path_skips

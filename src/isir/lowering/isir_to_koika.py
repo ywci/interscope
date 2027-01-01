@@ -383,37 +383,42 @@ def _expr_to_coq(expr: Any, state_types: Dict[str, str],
             b = _expr_to_coq(args[1], state_types, input_types, memory_names, True, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
             return f"({a} -> {b})"
         else:
-            if len(args) != 2:
-                raise ExprError(f"{op} expects 2 arguments")
-            a_type = _type_of_expr(args[0], state_types, input_types, memory_names, function_types, local_types, prev_state_var)
-            b_type = _type_of_expr(args[1], state_types, input_types, memory_names, function_types, local_types, prev_state_var)
+            if len(args) < 2:
+                raise ExprError(f"{op} expects at least 2 arguments")
+            arg_types = [_type_of_expr(a, state_types, input_types, memory_names,
+                                        function_types, local_types, prev_state_var)
+                         for a in args]
+            all_bool = all(t == "bool" for t in arg_types)
+
+            def _fold(parts, combine):
+                result = parts[0]
+                for p in parts[1:]:
+                    result = combine(result, p)
+                return result
+
             if op == 'xor':
-                a = _expr_to_coq(args[0], state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
-                b = _expr_to_coq(args[1], state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
-                if a_type == "bool" and b_type == "bool":
-                    return f"(xorb {a} {b})"
-                else:
-                    return f"(Nat.lxor {a} {b})"
-            if as_prop and a_type == "bool" and b_type == "bool":
-                a = _expr_to_coq(args[0], state_types, input_types, memory_names, True, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
-                b = _expr_to_coq(args[1], state_types, input_types, memory_names, True, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
-                if op == 'and':
-                    return f"({a} /\\ {b})"
-                else:
-                    return f"({a} \\/ {b})"
+                parts = [_expr_to_coq(a, state_types, input_types, memory_names,
+                                      False, state_var, inputs_var, function_types,
+                                      local_types, prev_state_var, widths, local_widths)
+                         for a in args]
+                fn = "xorb" if all_bool else "Nat.lxor"
+                return _fold(parts, lambda r, p: f"({fn} {r} {p})")
+            if as_prop and all_bool:
+                parts = [_expr_to_coq(a, state_types, input_types, memory_names,
+                                      True, state_var, inputs_var, function_types,
+                                      local_types, prev_state_var, widths, local_widths)
+                         for a in args]
+                sym = "/\\" if op == 'and' else "\\/"
+                return _fold(parts, lambda r, p: f"({r} {sym} {p})")
+            parts = [_expr_to_coq(a, state_types, input_types, memory_names,
+                                  False, state_var, inputs_var, function_types,
+                                  local_types, prev_state_var, widths, local_widths)
+                     for a in args]
+            if all_bool:
+                fn = "andb" if op == 'and' else "orb"
             else:
-                a = _expr_to_coq(args[0], state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
-                b = _expr_to_coq(args[1], state_types, input_types, memory_names, False, state_var, inputs_var, function_types, local_types, prev_state_var, widths, local_widths)
-                if a_type == "bool" and b_type == "bool":
-                    if op == 'and':
-                        return f"(andb {a} {b})"
-                    else:
-                        return f"(orb {a} {b})"
-                else:
-                    if op == 'and':
-                        return f"(Nat.land {a} {b})"
-                    else:
-                        return f"(Nat.lor {a} {b})"
+                fn = "Nat.land" if op == 'and' else "Nat.lor"
+            return _fold(parts, lambda r, p: f"({fn} {r} {p})")
 
     # Comparisons
     elif op in ('eq', 'neq', 'gt', 'lt', 'gte', 'lte', 'le', 'ge'):

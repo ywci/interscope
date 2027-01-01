@@ -872,20 +872,36 @@ def test_assume_inputs_axiom_quantifies_state():
 
 
 def test_malformed_rule_condition_raises():
-    """A 3-argument `and` in a rule condition must raise, not silently become True."""
+    """A malformed rule condition (a unary `and`) must raise, not silently pass."""
     from isir.utils.expr import ExprError
     spec_mod = isir.SpecModule(name="badcond")
     spec_mod.inputs = [isir.Interface(name="a", direction="input", data_type="bool"),
-                       isir.Interface(name="b", direction="input", data_type="bool"),
-                       isir.Interface(name="c", direction="input", data_type="bool")]
+                       isir.Interface(name="b", direction="input", data_type="bool")]
     spec_mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register", data_type="bits<4>", initial=0))
     spec_mod.rule_ops.append(isir.SpecRuleOp(
         rule_name="bad",
-        condition="(and a b c)",   # 3-arg and is invalid
+        condition="(and a)",   # unary and is malformed
         actions=["(write x (add (read x) 1))"],
 ))
     with pytest.raises(ExprError, match="invalid condition"):
         isir_to_koika.convert(spec_mod)
+
+
+def test_nary_and_condition_is_valid():
+    """An N-ary `and` in a rule condition folds over every argument."""
+    spec_mod = isir.SpecModule(name="nary")
+    spec_mod.inputs = [isir.Interface(name="a", direction="input", data_type="bool"),
+                       isir.Interface(name="b", direction="input", data_type="bool"),
+                       isir.Interface(name="c", direction="input", data_type="bool"),
+                       isir.Interface(name="d", direction="input", data_type="bool")]
+    spec_mod.state_ops.append(isir.SpecStateOp(state_name="x", kind="register", data_type="bits<4>", initial=0))
+    spec_mod.rule_ops.append(isir.SpecRuleOp(
+        rule_name="ok",
+        condition="(and a b c d)",
+        actions=["(write x (add (read x) 1))"],
+))
+    # Must not raise; the 4-ary and is legal.
+    isir_to_koika.convert(spec_mod)
 
 
 def test_bool_function_call_in_prop_context():

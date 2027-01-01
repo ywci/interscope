@@ -153,8 +153,49 @@ def test_assert_to_sva_basic():
     assert "cover" in sva_code or "// cover" in sva_code
 
 
+def test_assert_to_sva_cover_reachability():
+    """A `cover` directive lowers to `assert !(P)` (unbounded reachability via
+    counterexample); the direct-mode path matches."""
+    spec_mod = isir.SpecModule(name="test", clocks=[], resets=[])
+    spec_mod.property_ops = []
+    spec_mod.directive_ops = [isir.SpecDirectiveOp(
+        directive_name="goal", kind="cover", expression="(read full)")]
+    assert_mod = isir_to_assert.convert(spec_mod)
+    sva_code = assert_to_sva.convert(assert_mod)
+    assert "assert (!(full))" in sva_code
+    assert "cover (reachability)" in sva_code
+
+
+def test_assert_to_sva_variadic_and_or():
+    """An N-ary `and`/`or` folds over every argument (no truncation)."""
+    spec_mod = isir.SpecModule(name="test", clocks=[], resets=[])
+    spec_mod.property_ops = []
+    spec_mod.directive_ops = [
+        isir.SpecDirectiveOp(
+            directive_name="env",
+            kind="assume",
+            expression="(and (lte a 1) (lte 0 b) (lte b 3) (lte 0 c))",
+        ),
+        isir.SpecDirectiveOp(
+            directive_name="alt",
+            kind="assert",
+            expression="(or (eq x 0) (eq x 1) (eq x 2))",
+        ),
+    ]
+    assert_mod = isir_to_assert.convert(spec_mod)
+    sva_code = assert_to_sva.convert(assert_mod)
+    assert "a <= 1" in sva_code
+    assert "0 <= b" in sva_code
+    assert "b <= 3" in sva_code
+    assert "0 <= c" in sva_code
+    assert "x == 0" in sva_code
+    assert "x == 2" in sva_code
+
+
 def test_assert_to_sva_with_eventually():
-    """The procedural SVA backend skips eventually properties; the module should be empty."""
+    """Bounded liveness (`eventually P within N`) lowers to a negated immediate
+    assertion ``assert !(P && __isir_liveness_cycle <= N)`` with a saturating
+    cycle counter (reachability via counterexample)."""
     spec_mod = isir.SpecModule(name="test", clocks=[], resets=[])
     prop_op = isir.SpecPropertyOp(
         prop_name="eventual_grant",
@@ -165,8 +206,65 @@ def test_assert_to_sva_with_eventually():
     spec_mod.directive_ops = []
     assert_mod = isir_to_assert.convert(spec_mod)
     sva_code = assert_to_sva.convert(assert_mod)
-    assert "s_eventually" not in sva_code
+    assert "reg [3:0] __isir_liveness_cycle" in sva_code
+    assert "assert (!((grant) && (__isir_liveness_cycle <= 10)))" in sva_code
+    assert "bounded liveness (reachability)" in sva_code
     assert "endmodule" in sva_code
+
+
+def test_assert_to_sva_inline_with_eventually():
+    """The inline (direct-mode) path also emits the cycle counter + negated
+    reachability assertion."""
+    spec_mod = isir.SpecModule(name="test", clocks=[], resets=[])
+    spec_mod.property_ops = [isir.SpecPropertyOp(
+        prop_name="eventual_grant",
+        kind="liveness",
+        expression={"kind": "eventually", "operand": "(read grant)", "bound": 10},
+)]
+    spec_mod.directive_ops = []
+    assert_mod = isir_to_assert.convert(spec_mod)
+    sva_code = assert_to_sva.convert_inline(assert_mod)
+    assert "reg [3:0] __isir_liveness_cycle" in sva_code
+    assert "assert (!((grant) && (__isir_liveness_cycle <= 10)))" in sva_code
+    assert "bounded liveness (reachability)" in sva_code
+
+
+def test_assert_to_sva_eventually_multiple_bounds():
+    """Multiple bounded-liveness properties share one counter sized to the
+    largest bound; each keeps its own bound in the guard."""
+    spec_mod = isir.SpecModule(name="test", clocks=[], resets=[])
+    spec_mod.property_ops = [
+        isir.SpecPropertyOp(
+            prop_name="a", kind="liveness",
+            expression={"kind": "eventually", "operand": "(read a)", "bound": 3}),
+        isir.SpecPropertyOp(
+            prop_name="b", kind="liveness",
+            expression={"kind": "eventually", "operand": "(read b)", "bound": 12}),
+    ]
+    spec_mod.directive_ops = []
+    assert_mod = isir_to_assert.convert(spec_mod)
+    sva_code = assert_to_sva.convert(assert_mod)
+    # 12+1 needs 4 bits (13 -> bit_length 4)
+    assert "reg [3:0] __isir_liveness_cycle" in sva_code
+    assert "(__isir_liveness_cycle <= 3)" in sva_code
+    assert "(__isir_liveness_cycle <= 12)" in sva_code
+
+
+def test_assert_to_sva_eventually_counter_is_reset_aware():
+    """The bounded-liveness counter advances only on non-reset cycles, so
+    `within N` counts N active (post-reset) cycles."""
+    clocks = [{"name": "clk", "edge": "posedge"}]
+    resets = [{"name": "rst", "polarity": "active_high", "async": False,
+               "affects": "all"}]
+    spec_mod = isir.SpecModule(name="test", clocks=clocks, resets=resets,
+                               state_ops=[], rule_ops=[])
+    spec_mod.property_ops = [isir.SpecPropertyOp(
+        prop_name="goal", kind="liveness",
+        expression={"kind": "eventually", "operand": "(read grant)", "bound": 4})]
+    spec_mod.directive_ops = []
+    assert_mod = isir_to_assert.convert(spec_mod)
+    sva_code = assert_to_sva.convert(assert_mod)
+    assert "if (!(rst) && __isir_liveness_cycle <= 4)" in sva_code
 
 
 def test_assert_to_vhdl_basic():
