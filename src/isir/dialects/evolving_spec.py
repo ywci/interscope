@@ -20,7 +20,7 @@ class EvolvingSpecDialect(Dialect):
 # Prompt-dict interchange format version (bump on schema changes).  Downstream
 # mirrors (e.g. Tessera) can check this to detect drift without importing the
 # dialect itself.
-PROMPT_FORMAT_VERSION = "1.1"
+PROMPT_FORMAT_VERSION = "0.1"
 
 
 class VerificationStatus(str, Enum):
@@ -190,6 +190,10 @@ class EvolvingItem:
         d["status"] = _v(self.verification_status)
         if self.verification_round is not None:
             d["round"] = self.verification_round
+        if self.provenance is not None:
+            d["provenance"] = self.provenance
+        if self.defer_verification:
+            d["defer_verification"] = True
         if self.nl_anchor is not None:
             d["nl"] = self.nl_anchor
         if self.findings:
@@ -274,3 +278,40 @@ def synthetic_deferred_finding() -> Finding:
         evidence_ref="static_defer",
         evidence_hash="static_defer",
 )
+
+
+def from_prompt_dict(d: Dict[str, Any]) -> EvolvingSpec:
+    """Reconstruct an EvolvingSpec from its prompt-dict form.
+
+    The prompt dict omits evidence refs/hashes (they are audit-only), so the
+    reconstructed findings carry empty evidence_ref/evidence_hash.
+    """
+    items = []
+    for it in d.get("items", []):
+        items.append(EvolvingItem(
+            spec_item_id=it["item"],
+            verification_status=it.get("status", "pending"),
+            provenance=it.get("provenance"),
+            alternatives=list(it.get("alternatives", [])),
+            partial_spec=it.get("partial_spec"),
+            defer_verification=bool(it.get("defer_verification", False)),
+            nl_anchor=it.get("nl"),
+            verification_round=it.get("round"),
+            findings=[Finding(
+                error_class=f["error_class"],
+                issue_attribution=f["issue_attribution"],
+                verification_mode=f["verification_mode"],
+                generation_action=f["action"],
+                evidence_note=f.get("evidence", ""),
+                rtl_anchor=f.get("rtl"),
+                related_spec_item_ids=list(f.get("related_items", [])),
+                back_indexed_from=f.get("from_item"),
+            ) for f in it.get("findings", [])],
+        ))
+    return EvolvingSpec(name=d.get("name", ""), items=items)
+
+
+def from_prompt_yaml(text: str) -> EvolvingSpec:
+    """Reconstruct an EvolvingSpec from its prompt-dict YAML."""
+    import yaml
+    return from_prompt_dict(yaml.safe_load(text))

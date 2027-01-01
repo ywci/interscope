@@ -1,6 +1,6 @@
 # tests/unit/test_koika_compiler.py
 #
-# Unit tests for the Kōika compiler backend (koika_compiler.py).
+# Unit tests for the Kōika compiler backend.
 # Tests compiler path resolution and compile_ocaml_to_verilog functionality.
 
 import json as real_json

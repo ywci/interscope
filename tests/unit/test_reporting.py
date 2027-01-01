@@ -1,7 +1,7 @@
 # tests/unit/test_reporting.py
 #
-# Unit tests for reporting aggregation and export helpers
-# (isir.utils.reporting). Covers JSON/CSV export and summary statistics.
+# Unit tests for reporting aggregation and export helpers.
+# Covers JSON/CSV export and summary statistics.
 
 import csv
 import json

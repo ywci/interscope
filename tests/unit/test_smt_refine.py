@@ -1,6 +1,6 @@
 # tests/unit/test_smt_refine.py
 #
-# Unit tests for the bounded SMT refinement checker (smt_refine.py).
+# Unit tests for the bounded SMT refinement checker.
 
 import random
 import pytest

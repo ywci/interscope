@@ -1,7 +1,6 @@
 # tests/unit/test_split_rules.py
 #
-# Unit tests for the monolithic-rule splitting pass
-# (src/isir/lowering/split_rules.py).
+# Unit tests for the monolithic-rule splitting pass.
 
 import pytest
 from isir.dialects.isir import SpecModule, SpecRuleOp, SpecScheduleOp

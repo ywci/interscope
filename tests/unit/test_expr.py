@@ -1,8 +1,7 @@
 # tests/unit/test_expr.py
 #
-# Comprehensive unit tests for the ISIR expression engine
-# (src/isir/utils/expr.py). Covers parsing, evaluation,
-# type checking, and error handling.
+# Comprehensive unit tests for the ISIR expression engine. 
+# Covers parsing, evaluation, type checking, and error handling.
 
 import pytest
 from isir.utils.expr import (

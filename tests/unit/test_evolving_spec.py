@@ -7,7 +7,8 @@ from isir.dialects.evolving_spec import (
     VerificationStatus, ErrorClass, IssueAttribution, VerificationMode,
     GenerationAction, Finding, EvolvingItem, EvolvingSpec,
     RawEvidenceRecord, ISSUE_ATTRIBUTION_PRIORITY, attribution_priority,
-    evict_findings, synthetic_deferred_finding,
+    evict_findings, synthetic_deferred_finding, from_prompt_dict,
+    from_prompt_yaml,
 )
 
 
@@ -119,7 +120,7 @@ class TestPromptSerialization:
             ])
         spec = EvolvingSpec("fifo", items=[item])
         d = spec.to_prompt_dict()
-        assert d["format_version"] == "1.1"
+        assert d["format_version"] == "0.1"
         assert d["name"] == "fifo"
         assert d["module_header"]["round"] == 7
         assert d["items"][0]["item"] == "rule_write"
@@ -132,3 +133,26 @@ class TestPromptSerialization:
         assert "ev_hash" not in d["items"][0]["findings"][0]
         y = spec.to_prompt_yaml()
         assert "round: 7" in y and "action: repair_rtl" in y
+
+    def test_round_trip_preserves_lifecycle(self):
+        item = EvolvingItem(
+            "rule_write", verification_status="verified", verification_round=3,
+            provenance="nl_translation", defer_verification=False,
+            nl_anchor="ignore writes when full",
+            findings=[Finding(ErrorClass.COUNTEREXAMPLE,
+                              IssueAttribution.RTL_IMPLEMENTATION_ERROR,
+                              VerificationMode.RTL_CONFORMANCE,
+                              GenerationAction.REPAIR_RTL,
+                              evidence_note="cex: write_ptr increments when full=1")],
+        )
+        spec = EvolvingSpec("fifo", items=[item])
+        rt = from_prompt_dict(spec.to_prompt_dict())
+        assert rt.name == "fifo"
+        assert rt.items[0].spec_item_id == "rule_write"
+        assert rt.items[0].verification_status is VerificationStatus.VERIFIED
+        assert rt.items[0].verification_round == 3
+        assert rt.items[0].provenance == "nl_translation"
+        assert rt.items[0].findings[0].error_class is ErrorClass.COUNTEREXAMPLE
+        assert rt.items[0].findings[0].generation_action is GenerationAction.REPAIR_RTL
+        # yaml round-trip too
+        assert from_prompt_yaml(spec.to_prompt_yaml()).name == "fifo"

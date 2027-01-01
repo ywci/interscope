@@ -1,7 +1,6 @@
 # tests/unit/test_validator.py
 #
-# Unit tests for the .isir JSON-Schema validator
-# (src/isir/parser/validator.py).
+# Unit tests for the .isir JSON-Schema validator.
 
 import pytest
 from pathlib import Path

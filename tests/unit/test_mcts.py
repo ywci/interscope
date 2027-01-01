@@ -3,7 +3,6 @@
 # MCTS traversal (UCB1 selection + backpropagation) + --search flag.
 
 import math
-
 from isir.cli.verify import _setup_arg_parser
 from isir.verification.perf.perf_scorer import PERFNode
 from isir.verification.perf.mcts_traversal import MCTSConfig, MCTSTraversal

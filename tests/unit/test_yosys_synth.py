@@ -1,6 +1,6 @@
 # tests/unit/test_yosys_synth.py
 #
-# Unit tests for Yosys synthesis wrapper (isir.utils.yosys_synth).
+# Unit tests for Yosys synthesis wrapper.
 # subprocess.run and yosys discovery are mocked so no external binary runs.
 
 import pytest

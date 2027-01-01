@@ -1,8 +1,8 @@
 # tests/unit/test_ast_to_isir.py
 #
-# Unit tests for the canonical AST → SpecModule conversion
-# (lowering/ast_to_isir.py). Ensures that all AST fields
-# are faithfully translated to the spec dialect.
+# Unit tests for the canonical AST → SpecModule conversion. 
+# Ensures that all AST fields are faithfully translated to 
+# the spec dialect.
 
 import pytest
 from isir.parser.ast import (

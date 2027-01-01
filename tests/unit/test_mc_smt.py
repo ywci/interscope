@@ -292,8 +292,6 @@ def test_supported_op_surface_renders():
 
 
 def test_driven_bare_input_predicate_proves():
-    """P1.1: driven mode converts a bare input predicate to `const`; the
-    predicate encoder must accept it."""
     mod = isir.SpecModule(name="baredrive")
     mod.inputs.append(isir.Interface(name="en", direction="input", data_type="bool"))
     mod.state_ops.append(isir.SpecStateOp(state_name="acc", kind="register",
@@ -309,7 +307,6 @@ def test_driven_bare_input_predicate_proves():
 
 
 def test_unresolved_cti_emits_model(caplog):
-    """P1.2: an unresolved CTI logs its (s, s') models for diagnosis."""
     import logging
     mod = isir.SpecModule(name="ctilog")
     mod.state_ops.append(isir.SpecStateOp(state_name="count", kind="register",
