@@ -436,3 +436,72 @@ def test_rtl_container_carries_lowering_diagnostics():
     from isir.dialects import rtl
     c = rtl.RTLModuleContainer()
     assert c.diagnostics == []
+
+
+def test_merged_action_uses_flat_uprogn():
+    """Writes must be combined as a flat UProgn list, not a nested USeq chain."""
+    from isir.lowering.koika_to_rtl import _merged_action
+
+    out = _merged_action(["write0(A, eA)", "write0(B, eB)", "write0(C, eC)"])
+    assert out == "USugar (UProgn [{{ write0(A, eA) }}; {{ write0(B, eB) }}; {{ write0(C, eC) }}])"
+    # single action still works
+    assert _merged_action(["write0(A, eA)"]) == "USugar (UProgn [{{ write0(A, eA) }}])"
+
+
+def test_fold_nat_succ_chains(tmp_path):
+    """Succ chains fold to ints; succ applied to a variable is left alone."""
+    from isir.lowering.koika_to_rtl import _fold_nat_succ_chains
+
+    ml = tmp_path / "x.ml"
+    ml.write_text(
+        "Bits.of_N (Stdlib.Int.succ (Stdlib.Int.succ (Stdlib.Int.succ 0))) "
+        "((fun p->2*p) 1)\n"
+        "let length = function [] -> 0 | _ :: l' -> Stdlib.Int.succ (length l')\n"
+    )
+    _fold_nat_succ_chains(ml)
+    out = ml.read_text()
+    assert "Bits.of_N (3)" in out
+    assert "Stdlib.Int.succ (length l')" in out  # untouched (variable arg)
+    assert "Stdlib.Int.succ (Stdlib.Int.succ" not in out  # no chain remains
+
+
+def test_normalize_ocaml5_compat(tmp_path):
+    """Pervasives.X is rewritten to Stdlib.X (OCaml 5 dropped Pervasives)."""
+    from isir.lowering.koika_to_rtl import _normalize_ocaml5_compat
+
+    ml = tmp_path / "x.ml"
+    ml.write_text("let a = Pervasives.succ 1\nlet b = Stdlib.Int.succ 2\n")
+    _normalize_ocaml5_compat(ml)
+    out = ml.read_text()
+    assert "Pervasives." not in out
+    assert "Stdlib.succ 1" in out
+    assert "Stdlib.Int.succ 2" in out  # untouched
+
+
+def test_find_ocaml5_toolchain(monkeypatch, tmp_path):
+    """KOIKA5_DIR enables the OCaml 5.x toolchain; unset disables it."""
+    from isir.lowering.koika_to_rtl import _find_ocaml5_toolchain
+
+    monkeypatch.delenv("KOIKA5_DIR", raising=False)
+    assert _find_ocaml5_toolchain() is None
+
+    # a dir without the cuttlec binary -> still None
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("KOIKA5_DIR", str(empty))
+    assert _find_ocaml5_toolchain() is None
+
+    # a dir with the expected layout -> returns a (cuttlec, env_prefix) pair
+    d = tmp_path / "koika5"
+    (d / "_build/default/ocaml").mkdir(parents=True)
+    (d / "_build/install/default/lib").mkdir(parents=True)
+    (d / "_build/default/ocaml/cuttlec.exe").write_text("")
+    monkeypatch.setenv("KOIKA5_DIR", str(d))
+    monkeypatch.setenv("OPAM5_ROOT", "/tmp/opam5")
+    monkeypatch.setenv("OPAM5_SWITCH", "ocaml5")
+    result = _find_ocaml5_toolchain()
+    assert result is not None
+    cuttlec, env_prefix = result
+    assert cuttlec.endswith("cuttlec.exe")
+    assert "--switch=ocaml5" in env_prefix
+    assert str(d / "_build/install/default/lib") in env_prefix

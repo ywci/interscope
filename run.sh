@@ -204,6 +204,7 @@ run_clean_all() {
             "third_party/rocq-mcp"
             "third_party/acl2-mcp"
             "third_party/koika"
+            "third_party/koika5"
             "third_party/kalyx"
             "third_party/acl2"
             "third_party/acl2-books"
@@ -236,7 +237,7 @@ run_clean_all() {
         done
     fi
     log_warning "System-installed tools are NOT removed:"
-    echo "    opam switches (e.g. coq-8.18-ocaml-4.14, default), SymbiYosys,"
+    echo "    opam switches (e.g. coq-8.18-ocaml-4.14, koika-ocaml-5.2, default), SymbiYosys,"
     echo "    Coq, uv, and any globally installed Python packages (ACL2 built into"
     echo "    third_party/acl2 IS removed by this deep clean)."
     echo "    The global uv cache (\$XDG_CACHE_HOME/uv or ~/.cache/uv) is also left"

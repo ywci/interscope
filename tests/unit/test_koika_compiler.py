@@ -164,3 +164,14 @@ def test_diff_ops_enables_slice_and_mod_lowering():
     assert not _has_unsupported_ops(m, diff_ops=True)
     out2 = _coq_bits_expr(m, {_reg_ctor("x"): 8}, 4)
     assert "read0(Reg_X)" in out2
+
+
+def test_min_max_lowered_with_let_binding():
+    """`min`/`max` lower to a `let`-bound comparison so a nested chain does not
+    textually duplicate sub-expressions (which previously blew up the RTL)."""
+    from isir.lowering.koika_to_rtl import _coq_bits_expr, _reg_ctor
+    from isir.utils.expr import parse_sexpr
+    widths = {_reg_ctor("x"): 8, _reg_ctor("y"): 8}
+    out = _coq_bits_expr(parse_sexpr("(min (read x) (read y))"), widths, 8)
+    assert "let x := read0(Reg_X) in let y := read0(Reg_Y)" in out
+    assert "read0(Reg_X)" in out and "read0(Reg_Y)" in out

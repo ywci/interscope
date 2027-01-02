@@ -508,6 +508,7 @@ def load_config(
         "ic3_max_steps": 1000,
         "simulation_cycles": 1000,
         "formal_timeout": 300,
+        "reachability_timeout": 1800,
         "mc_prover": "ric3",
         "split_monolithic_rules": False,
         "rule_split_attribute": "split"

@@ -518,6 +518,15 @@ KOIKA_REQUIRED_COQ_VERSION="8.18.0"
 KOIKA_REQUIRED_OCAML_VERSION="4.14.2"
 KOIKA_SWITCH_NAME="coq-8.18-ocaml-4.14"
 
+# ocamlopt 4.14.2's GADT codegen stack-overflows on large extracted designs
+# (e.g. cn04's ~1.2 MB `sel` write), while OCaml 5.x compiles them.  The Coq
+# library must stay on Coq 8.18 / OCaml 4.14, so the cuttlec (Kōika's OCaml
+# compiler) is built in a SECOND switch against OCaml 5.x, from a scratch copy
+# that reuses the Coq-extracted cuttlebone/extr.ml.
+KOIKA5_REQUIRED_OCAML_VERSION="5.2.0"
+KOIKA5_SWITCH_NAME="koika-ocaml-5.2"
+KOIKA5_DIR="$SCRIPT_DIR/third_party/koika5"
+
 check_koika_environment() {
     if opam switch list --short 2>/dev/null | grep -q "^${KOIKA_SWITCH_NAME}$"; then
         opam switch "$KOIKA_SWITCH_NAME" >/dev/null 2>&1
@@ -836,6 +845,15 @@ METAEOF
     mkdir -p "$WRAPPER_DIR"
     cat > "$WRAPPER_DIR/koika" <<EOF
 #!/bin/bash
+# Prefer the OCaml 5.x cuttlec (fixes the ocamlopt GADT stack-overflow on large
+# designs) when it was built; otherwise fall back to the 4.14.2 build.
+KOIKA5_CUTTLEC="$KOIKA5_DIR/_build/default/ocaml/cuttlec.exe"
+KOIKA5_LIB="$KOIKA5_DIR/_build/install/default/lib"
+if [[ -x "\$KOIKA5_CUTTLEC" && -d "\$KOIKA5_LIB" ]]; then
+    eval \$(opam env --switch="$KOIKA5_SWITCH_NAME")
+    export OCAMLPATH="\${OCAMLPATH:-}:\$KOIKA5_LIB"
+    exec "\$KOIKA5_CUTTLEC" "\$@"
+fi
 eval \$(opam env)
 WRAPPER_DIR="\$(cd "\$(dirname "\$0")" && pwd)"
 export OCAMLPATH="\${OCAMLPATH:-}:\$WRAPPER_DIR/../_build/install/default/lib"
@@ -924,6 +942,81 @@ EOF
     rm -rf "$SMOKE_DIR"
 
     cd "$SCRIPT_DIR"
+    install_koika_ocaml5
+}
+
+install_koika_ocaml5() {
+    if [[ "$INSTALL_EXTERNAL" != "true" ]]; then
+        return 0
+    fi
+    if ! command -v opam &>/dev/null; then
+        return 0
+    fi
+
+    log_info "Setting up Kōika cuttlec on OCaml $KOIKA5_REQUIRED_OCAML_VERSION (fixes the ocamlopt GADT stack-overflow)..."
+
+    # 1. Create the OCaml 5.x switch if it does not already exist.
+    if ! opam switch list --short 2>/dev/null | grep -q "^${KOIKA5_SWITCH_NAME}$"; then
+        log_info "Creating opam switch '$KOIKA5_SWITCH_NAME' (OCaml $KOIKA5_REQUIRED_OCAML_VERSION)..."
+        if ! opam switch create "$KOIKA5_SWITCH_NAME" \
+                "ocaml-base-compiler.$KOIKA5_REQUIRED_OCAML_VERSION" --yes; then
+            log_warning "Failed to create the OCaml 5.x switch; Kōika cuttlec stays on 4.14.2 (large designs may overflow)."
+            return 0
+        fi
+    fi
+
+    # 2. Install the Jane Street deps (pinned to v0.16.x, the same line the
+    #    4.14 Kōika build uses; newer lines can change the Kōika-facing API).
+    log_info "Installing Kōika OCaml dependencies in switch '$KOIKA5_SWITCH_NAME'..."
+    local koika5_deps=(
+        "zarith.1.14" "hashcons.1.4.0" "core.v0.16.2" "core_unix.v0.16.0"
+        "ppx_jane.v0.16.0" "dune.3.19.0" "base.v0.16.5" "stdio.v0.16.0"
+        "parsexp.v0.16.0"
+    )
+    if ! opam install --switch "$KOIKA5_SWITCH_NAME" "${koika5_deps[@]}" -y; then
+        log_warning "Failed to install Kōika OCaml deps in the 5.x switch; keeping the 4.14.2 cuttlec."
+        return 0
+    fi
+
+    # 3. Reuse the Coq-extracted cuttlebone/extr.ml (the only OCaml module that
+    #    comes from Coq), so the OCaml part builds without coqc (which stays on
+    #    the 4.14 switch).
+    local KOIKA_DIR="$SCRIPT_DIR/third_party/koika"
+    local extr_ml="$KOIKA_DIR/_build/default/ocaml/cuttlebone/extr.ml"
+    local extr_mli="$KOIKA_DIR/_build/default/ocaml/cuttlebone/extr.mli"
+    if [[ ! -f "$extr_ml" || ! -f "$extr_mli" ]]; then
+        log_warning "Pre-extracted cuttlebone/extr.ml not found; skipping the OCaml 5.x cuttlec."
+        return 0
+    fi
+
+    log_info "Preparing scratch Kōika copy at '$KOIKA5_DIR'..."
+    rm -rf "$KOIKA5_DIR"
+    mkdir -p "$KOIKA5_DIR"
+    if ! (cd "$KOIKA_DIR" && tar --exclude=_build --exclude=.git -cf - .) \
+            | (cd "$KOIKA5_DIR" && tar -xf -); then
+        log_warning "Failed to copy the Kōika source; skipping the OCaml 5.x cuttlec."
+        return 0
+    fi
+    cp "$extr_ml" "$KOIKA5_DIR/ocaml/cuttlebone/extr.ml"
+    cp "$extr_mli" "$KOIKA5_DIR/ocaml/cuttlebone/extr.mli"
+    # OCaml 5 dropped the top-level Pervasives module.
+    sed -i.bak 's/Pervasives\./Stdlib./g' "$KOIKA5_DIR/ocaml/cuttlebone/extr.ml"
+    rm -f "$KOIKA5_DIR/ocaml/cuttlebone/extr.ml.bak"
+    # The Coq theory is already captured by the pre-extracted extr.ml; drop it
+    # and the coq.extraction stanza so the OCaml part builds without coqc.
+    mv "$KOIKA5_DIR/coq/dune" "$KOIKA5_DIR/coq/dune.disabled" 2>/dev/null || true
+    sed -i.bak '/^(coq.extraction/,$d' "$KOIKA5_DIR/ocaml/cuttlebone/dune"
+    rm -f "$KOIKA5_DIR/ocaml/cuttlebone/dune.bak"
+
+    # 4. Build the cuttlec + koika.registry against OCaml 5.x.
+    log_info "Building Kōika OCaml targets on OCaml $KOIKA5_REQUIRED_OCAML_VERSION..."
+    if ! (cd "$KOIKA5_DIR" && eval "$(opam env --switch="$KOIKA5_SWITCH_NAME")" \
+            && dune build @install 2>&1 | tee /tmp/koika5_build.log); then
+        log_warning "Kōika OCaml 5.x build failed; keeping the 4.14.2 cuttlec. See /tmp/koika5_build.log"
+        return 0
+    fi
+
+    log_success "Kōika cuttlec built on OCaml $KOIKA5_REQUIRED_OCAML_VERSION at '$KOIKA5_DIR'."
 }
 
 install_kalyx() {
@@ -1322,10 +1415,12 @@ install_ric3
 if [[ "$INSTALL_EXTERNAL" == "true" ]]; then
     if [[ -n "${KOIKA_SWITCH_NAME:-}" ]] && opam switch list --short 2>/dev/null | grep -q "^${KOIKA_SWITCH_NAME}$"; then
         echo ""
-        echo "${YELLOW}${BOLD}IMPORTANT:${RESET} Kōika uses its own opam switch '$KOIKA_SWITCH_NAME'."
+        echo "${YELLOW}${BOLD}IMPORTANT:${RESET} Kōika uses its own opam switch '$KOIKA_SWITCH_NAME' (Coq 8.18 / OCaml 4.14)."
         echo "  Activate it before running the project:"
         echo "    opam switch $KOIKA_SWITCH_NAME"
         echo "    eval \$(opam env)"
+        echo "  The cuttlec runs on a second switch '$KOIKA5_SWITCH_NAME' (OCaml $KOIKA5_REQUIRED_OCAML_VERSION),"
+        echo "  which the 'koika' wrapper selects automatically."
         echo ""
     fi
 

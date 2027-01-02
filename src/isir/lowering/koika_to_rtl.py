@@ -7,6 +7,8 @@
 
 import json
 import os
+import resource as _resource
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,11 +16,149 @@ import re
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any
 from isir.dialects import isir, rtl
-from isir.utils.expr import parse_sexpr, ExprError, expr_to_string, unfold_user_functions
+from isir.utils.expr import (parse_sexpr, ExprError, expr_to_string,
+                              unfold_user_functions, collapse_minmax,
+                              fold_constants)
 from isir.utils.logger import get_logger
 from isir.utils.config_loader import get_project_root
 
+
+def _raise_stack_limit() -> None:
+    """Raise the process stack limit so the OCaml compiler (ocamlopt, driven by
+    cuttlec) does not stack-overflow on large extracted designs (e.g. cn04's
+    deeply-nested min/max rules).  Best-effort: a sandbox/seccomp may forbid
+    ``setrlimit``, in which case this is a no-op."""
+    try:
+        soft, hard = _resource.getrlimit(_resource.RLIMIT_STACK)
+        if soft != _resource.RLIM_INFINITY and hard != _resource.RLIM_INFINITY:
+            _resource.setrlimit(_resource.RLIMIT_STACK, (hard, hard))
+    except Exception:
+        pass
+
 logger = get_logger(__name__)
+
+
+def _merged_action(actions: List[str]) -> str:
+    """Combine write actions into a single Kōika action as a flat ``UProgn``.
+
+    ``a; b; c; ...`` is left-associative ``USeq`` and extracts to a left-nested
+    ``USeq (USeq ...)`` tree; ``ocamlopt``'s code generator overflows on such a
+    deeply-nested extracted expression for large designs (cn04).  ``UProgn
+    [a; b; c; ...]`` is a flat *list* of actions — semantically identical (it
+    desugars to the same write priority via ``uprogn``) — and extracts to a
+    list literal, which compiles in constant nesting depth.
+    """
+    items = "; ".join(f"{{{{ {a} }}}}" for a in actions)
+    return f"USugar (UProgn [{items}])"
+
+
+def _fold_nat_succ_chains(ml_file: Path) -> None:
+    """Fold constant ``Stdlib.Int.succ`` chains in the extracted OCaml to ints.
+
+    Coq ``nat`` literals (the bit-vector *widths* in ``|w`dN|``) extract to
+    unary ``Stdlib.Int.succ (Stdlib.Int.succ (... 0))`` chains.  A large design
+    can carry >100k of these, bloating the ``.ml`` enough that ocamlopt overflows
+    while compiling it.  They are pure constants, so folding them to a single
+    integer literal is exact and only touches literal chains (``succ`` applied to
+    a variable is left untouched).
+    """
+    text = ml_file.read_text()
+    succ = "Stdlib.Int.succ"
+    n = len(text)
+    out: List[str] = []
+    i = 0
+    while i < n:
+        if not text.startswith(succ, i):
+            out.append(text[i])
+            i += 1
+            continue
+        k = i
+        depth = 0
+        leaf = None
+        ok = True
+        while True:
+            if not text.startswith(succ, k):
+                ok = False
+                break
+            k += len(succ)
+            while k < n and text[k] in " \t\n":
+                k += 1
+            if k < n and text[k] == "(":
+                depth += 1
+                k += 1
+                while k < n and text[k] in " \t\n":
+                    k += 1
+                continue
+            if k < n and text[k].isdigit():
+                m = k
+                while m < n and text[m].isdigit():
+                    m += 1
+                leaf = int(text[k:m])
+                k = m
+                break
+            ok = False
+            break
+        if not ok or leaf is None:
+            out.append(text[i:i + len(succ)])
+            i += len(succ)
+            continue
+        closed = 0
+        while closed < depth and k < n:
+            while k < n and text[k] in " \t\n":
+                k += 1
+            if k < n and text[k] == ")":
+                k += 1
+                closed += 1
+            else:
+                break
+        if closed != depth:
+            out.append(text[i:i + len(succ)])
+            i += len(succ)
+            continue
+        out.append(str(leaf + depth + 1))
+        i = k
+    ml_file.write_text("".join(out))
+
+
+def _normalize_ocaml5_compat(ml_file: Path) -> None:
+    """Rewrite the extracted OCaml so it compiles under both OCaml 4 and 5.
+
+    OCaml 5 removed the top-level ``Pervasives`` module (its contents moved to
+    ``Stdlib``).  Kōika's extraction still emits ``Pervasives.succ`` (from
+    ``Extract Inductive Vect.index' => int [ "0" "Pervasives.succ" ]``), so
+    rewrite it to ``Stdlib.succ`` — valid on both OCaml 4 and 5.
+    """
+    text = ml_file.read_text()
+    if "Pervasives." in text:
+        ml_file.write_text(text.replace("Pervasives.", "Stdlib."))
+
+
+def _find_ocaml5_toolchain() -> Optional[Tuple[str, str]]:
+    """Return ``(cuttlec, env_prefix)`` for an OCaml 5.x Kōika build, or None.
+
+    OCaml 5.x fixes the ocamlopt GADT-codegen stack-overflow that 4.14.2 hits on
+    large extracted designs (cn04).  Enable it by pointing ``KOIKA5_DIR`` at a
+    Kōika checkout whose OCaml part was built against OCaml 5.x; ``OPAM5_ROOT``
+    and ``OPAM5_SWITCH`` name the opam root/switch holding that OCaml 5.x
+    compiler.  ``env_prefix`` is the bash preamble that activates that switch and
+    makes its ``koika.registry`` findable before ``exec``ing cuttlec.
+    """
+    koika5_dir = os.environ.get("KOIKA5_DIR")
+    if not koika5_dir:
+        return None
+    cuttlec = Path(koika5_dir) / "_build/default/ocaml/cuttlec.exe"
+    install_lib = Path(koika5_dir) / "_build/install/default/lib"
+    if not cuttlec.exists() or not install_lib.is_dir():
+        return None
+    opam_root = os.environ.get("OPAM5_ROOT", str(Path.home() / ".opam5"))
+    switch = os.environ.get("OPAM5_SWITCH", "ocaml5")
+    env_prefix = (
+        f'eval "$(opam env --root={shlex.quote(opam_root)} '
+        f'--switch={shlex.quote(switch)} 2>/dev/null)" && '
+        f'export OCAMLPATH="{shlex.quote(str(install_lib))}:${{OCAMLPATH:-}}" && '
+    )
+    return (str(cuttlec), env_prefix)
+
 
 from dataclasses import dataclass
 
@@ -93,6 +233,7 @@ def convert(
     """Lower a SpecModule to Verilog RTL. External inputs are internalized and exposed."""
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    _raise_stack_limit()
 
     design_name = spec_module.name
     original_inputs = list(spec_module.inputs)
@@ -141,12 +282,42 @@ def convert(
         raise KoikaToRTLError("Coq extraction did not produce %s.ml" % design_name)
     (output_dir / f"{design_name}.mli").touch()
 
-    # 4. Invoke cuttlec on the extracted OCaml
-    compiler = _find_compiler(koika_path)
-    cmd = [str(compiler), str(ml_file), "-T", "verilog", "-o", str(output_dir)]
-    logger.info("Invoking Kōika compiler: %s", " ".join(cmd))
+    # Fold the unary `Stdlib.Int.succ` chains that Coq's `nat` extraction emits
+    # for bit-vector widths.  They are pure constants, but a large design carries
+    # >100k of them and ocamlopt overflows while compiling the resulting `.ml`.
+    _fold_nat_succ_chains(ml_file)
+    # OCaml 5 dropped `Pervasives`; rewrite it so the .ml compiles on 4 and 5.
+    _normalize_ocaml5_compat(ml_file)
+
+    # 4. Invoke cuttlec on the extracted OCaml.  Prefer an OCaml 5.x Kōika build
+    # when configured (KOIKA5_DIR): 4.14.2's GADT codegen stack-overflows on
+    # large extracted designs (cn04), while 5.x compiles them.
+    ocaml5 = _find_ocaml5_toolchain()
+    if ocaml5 is not None:
+        compiler5, env_prefix = ocaml5
+        # Run through bash to activate the OCaml 5.x switch (so cuttlec's
+        # `ocamlfind ocamlopt` is 5.x) and expose its `koika.registry`.
+        cmd = ["bash", "-c",
+               "ulimit -s unlimited 2>/dev/null; " + env_prefix +
+               "exec " + shlex.quote(compiler5) + " " +
+               shlex.quote(str(ml_file)) + " -T verilog -o " +
+               shlex.quote(str(output_dir))]
+        cuttlec_timeout = 3600
+        logger.info("Invoking Kōika compiler (OCaml 5.x): %s", " ".join(cmd))
+    else:
+        compiler = _find_compiler(koika_path)
+        # Run through bash so we can raise the stack limit first: ocamlopt (which
+        # cuttlec drives to build the simulator .kpkg) stack-overflows on large
+        # designs, and `ulimit -s` in a fresh shell is the most portable fix.
+        cmd = ["bash", "-c",
+               "ulimit -s unlimited 2>/dev/null; exec " +
+               shlex.quote(str(compiler)) + " " +
+               shlex.quote(str(ml_file)) + " -T verilog -o " +
+               shlex.quote(str(output_dir))]
+        cuttlec_timeout = 300
+        logger.info("Invoking Kōika compiler: %s", " ".join(cmd))
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=str(output_dir), check=True)
+        subprocess.run(cmd, capture_output=True, text=True, timeout=cuttlec_timeout, cwd=str(output_dir), check=True)
     except subprocess.CalledProcessError as e:
         logger.error("Kōika compiler stderr:\n%s", e.stderr)
         raise KoikaToRTLError(f"Kōika compilation failed: {e.stderr[:500]}")
@@ -392,7 +563,7 @@ def _opam_coqc_command(flag: str, path: str, coq_file: Path) -> List[str]:
     """coqc invocation inside opam env."""
     return [
         "bash", "-c",
-        f'eval $(opam env) && coqc {flag} {path} Koika {coq_file}'
+        f'ulimit -s unlimited 2>/dev/null; eval $(opam env) && coqc {flag} {path} Koika {coq_file}'
     ]
 
 
@@ -602,7 +773,8 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
                 dest = parsed[1]
                 if isinstance(dest, str):
                     sub = f"{rule.rule_name}_act_{ridx}"
-                    expr_val = parse_sexpr(unfold_user_functions(parsed[2], functions))
+                    expr_val = fold_constants(collapse_minmax(
+                        parse_sexpr(unfold_user_functions(parsed[2], functions))))
                     # Skip memory ops and unsupported arithmetic AFTER inlining, so
                     # an unsupported op inside a user-function body is also caught.
                     if _has_unsupported_ops(expr_val, diff_ops=diff_ops):
@@ -760,7 +932,7 @@ def _generate_coq_design(spec_module: isir.SpecModule, params: Dict[str, int], d
             coq_expr = _coq_bits_expr(expr_val, reg_widths, target_width)
             cap_dest = _reg_ctor(dest)
             actions.append(f"write0({cap_dest}, {coq_expr})")
-        lines.append(f"  | Step_merged => {{{{ {'; '.join(actions)} }}}}")
+        lines.append(f"  | Step_merged => {_merged_action(actions)}")
     else:
         if registers:
             first_reg = _reg_ctor(registers[0].state_name)
@@ -968,9 +1140,11 @@ def _coq_bits_expr(expr, reg_widths: dict, current_width: int) -> str:
         a = _coq_bits_expr(args[0], reg_widths, current_width)
         b = _coq_bits_expr(args[1], reg_widths, current_width)
         # Kōika's frontend has no C ternary; use its `if ... then ... else`.
+        # `let`-bind the operands so a nested min/max chain does not textually
+        # duplicate sub-expressions (which blows up the RTL exponentially).
         if op == 'min':
-            return f"(if ({a} < {b}) then {a} else {b})"
-        return f"(if ({b} < {a}) then {a} else {b})"
+            return f"(let x := {a} in let y := {b} in (if x < y then x else y))"
+        return f"(let x := {a} in let y := {b} in (if y < x then x else y))"
     
     elif op in ('and', 'band', 'land', 'or', 'bor', 'lor', 'not', 'xor'):
         op_width = _infer_expr_width(expr, reg_widths)

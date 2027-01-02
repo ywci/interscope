@@ -433,8 +433,8 @@ transition) make the QF-ABV free-variable induction step look non-inductive, the
 `quantified_induction` module
 (`isir.verification.sat_gate.quantified_induction`) checks the correct
 ∀-quantified step by Skolemizing the conclusion and instantiating the
-∀-antecedents at the transition's written indices; this closes the
-`axi_llc_evict_ownership` ownership invariants that the plain step cannot.
+∀-antecedents at the transition's written indices; this closes ownership
+invariants that the plain step cannot.
 
 **Measurements.** The gate reports its metrics on every run whenever it is enabled — there is no separate toggle; the counters are always computed and printed in the `--verify` SAT-gate log line:
 

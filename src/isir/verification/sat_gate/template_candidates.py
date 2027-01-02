@@ -163,19 +163,6 @@ def strengthening_candidates(inv, memories=None):
 
 
 def ownership_exists_dual_candidates(inv, memories, widths):
-    """Ownership "exists-dual" (V1) candidate for the holder<->line bijection.
-
-    For an implication whose antecedent asserts ``holder h matches line i``
-    (``htag[h]=dtag[i]`` and ``hset[h]=slice(i,hi,lo)``) with a valid+reserved
-    conclusion, emit the backward/existential dual
-
-        hvalid[h]=1  ->  OR_k (dvalid[way_k]=1 & dtag[way_k]=htag[h] & dresv[way_k]=1)
-
-    where ``way_k = hset[h] * 2**lo + k``.  This is the missing half of the
-    ``dresv <-> holder`` bijection and closes
-    ``axi_llc_evict_ownership.held_dirty_line_is_reserved`` (with the other
-    invariants as strengthening).  Caller verifies inductiveness.
-    """
     from isir.utils.expr import parse_sexpr
     from isir.verification.sat_gate.function_inliner import sexpr_to_string
 

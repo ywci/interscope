@@ -9,6 +9,8 @@ from isir.utils.expr import (
     eval_expr,
     type_check_expr,
     expr_to_string,
+    collapse_minmax,
+    fold_constants,
     ExprError
 )
 
@@ -353,3 +355,53 @@ def test_ashr_eval_two_complement():
     assert eval_expr("(shr x 1)", {"x": 128}, {}, {}, width=8, widths=widths) == 64
     # 0xFF is -1 in two's complement: any arithmetic shift keeps it -1.
     assert eval_expr("(ashr x 3)", {"x": 255}, {}, {}, width=8, widths=widths) == 255
+
+
+def test_collapse_minmax_matches_selection_sort():
+    """The min/max peephole rewrites selection-sort min/max to nested min/max
+    with identical semantics."""
+    import random
+    for op in ("min", "max"):
+        cmp = "lte" if op == "min" else "gte"
+        for _ in range(100):
+            vals = {f"v{i}": random.randint(0, 255) for i in range(3)}
+            # selection-sort min/max of 3 values (2-ary and so eval_expr accepts it)
+            orig = [
+                "ite",
+                ["and", [cmp, "v0", "v1"], [cmp, "v0", "v2"]],
+                "v0",
+                ["ite", [cmp, "v1", "v2"], "v1", "v2"],
+            ]
+            collapsed = collapse_minmax(orig)
+            assert eval_expr(orig, dict(vals)) == eval_expr(collapsed, dict(vals)), (op, vals)
+            assert collapsed[0] == op
+            assert collapsed[2][0] == op
+
+
+def test_fold_constants_matches_eval():
+    """fold_constants collapses literal arithmetic exactly at the operand width."""
+    import random
+    for op in ("add", "sub", "mul"):
+        for _ in range(100):
+            a = random.randint(0, 255)
+            b = random.randint(0, 255)
+            w = max(a.bit_length(), b.bit_length(), 1)
+            orig = [op, a, b]
+            folded = fold_constants(orig)
+            if isinstance(folded, int):
+                # must equal eval at the operand width (wrap at 2^w)
+                if op == "add":
+                    expect = (a + b) % (1 << w)
+                elif op == "sub":
+                    expect = (a - b) % (1 << w)
+                else:
+                    expect = (a * b) % (1 << w)
+                assert folded == expect, (op, a, b, folded, expect)
+            else:
+                # not folded -> the result overflowed w bits
+                r = (a + b if op == "add" else a - b if op == "sub" else a * b)
+                assert not (0 <= r < (1 << w)), (op, a, b)
+
+    # the cn04 idiom: (add 12 64) -> 76
+    assert fold_constants(["add", 12, 64]) == 76
+    assert fold_constants(["add", 1, 64]) == 65

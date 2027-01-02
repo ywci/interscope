@@ -68,6 +68,7 @@ verification:
   bmc_max_depth: 100
   ic3_max_steps: 1000
   formal_timeout: 300
+  reachability_timeout: 1800 # timeout (s) for liveness/reachability BMC (witness search grows super-linearly per step)
   mc_prover: "ric3" # MC prover: bmc (bounded, unsound) | induction (k-induction) | abc_pdr (IC3/PDR via SymbiYosys) | ric3 (AIGER) | houdini
   split_monolithic_rules: true # enable rule splitting to break deep ite chains
   rule_split_attribute: "split"

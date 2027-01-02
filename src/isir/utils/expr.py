@@ -591,3 +591,96 @@ def unfold_user_functions(sexpr: Union[str, List, int, bool], functions: List[Di
         return n
 
     return expr_to_string(_unfold(node))
+
+
+def _collect_minmax_values(expr: Any) -> Any:
+    """Return (comparator, [values]) if ``expr`` is a selection-sort min/max,
+    else None.  ``comparator`` is 'lte' (min) or 'gte' (max)."""
+    if not (isinstance(expr, list) and len(expr) == 4 and expr[0] == 'ite'):
+        return None
+    cond, pivot, rest = expr[1], expr[2], expr[3]
+    if not isinstance(cond, list) or not cond:
+        return None
+
+    # Base case: (ite (lte a b) a b)  ->  [a, b]
+    if cond[0] in ('lte', 'gte'):
+        if len(cond) == 3 and cond[1] == pivot:
+            return (cond[0], [pivot, cond[2]])
+        return None
+
+    # Recursive case: (ite (and (CMP x y1) (CMP x y2) ...) x (rest))
+    if cond[0] != 'and':
+        return None
+    conj = cond[1:]
+    if not conj:
+        return None
+    cmp_op = None
+    others: List[Any] = []
+    for c in conj:
+        if not (isinstance(c, list) and len(c) == 3 and c[0] in ('lte', 'gte')):
+            return None
+        if cmp_op is None:
+            cmp_op = c[0]
+        elif c[0] != cmp_op:
+            return None
+        if c[1] != pivot:
+            return None
+        others.append(c[2])
+    if not others:
+        return None
+    rest_result = _collect_minmax_values(rest)
+    if rest_result is None:
+        return None
+    rest_cmp, rest_values = rest_result
+    if rest_cmp != cmp_op:
+        return None
+    return (cmp_op, [pivot] + rest_values)
+
+
+def _build_balanced_minmax(op: str, values: List[Any]) -> Any:
+    """Build a balanced min/max tree over ``values`` (depth O(log N))."""
+    if len(values) == 1:
+        return values[0]
+    mid = len(values) // 2
+    left = _build_balanced_minmax(op, values[:mid])
+    right = _build_balanced_minmax(op, values[mid:])
+    return [op, left, right]
+
+
+def collapse_minmax(expr: Any) -> Any:
+    """Rewrite selection-sort min/max expressions to a balanced min/max tree.
+
+    The ``min/max of N values`` idiom produced by the model generator expands to
+    O(N^2) ``lte``/``gte`` comparisons inside nested ``ite``s, which bloats the
+    RTL and makes model checking time out.  This peephole recognises the pattern
+    ``(ite (and (CMP x y1) (CMP x y2) ...) x (rest))`` and folds it to a
+    balanced ``(min (min ...) (min ...))`` / ``(max ...)`` tree — O(N)
+    comparisons at O(log N) depth.
+    """
+    if isinstance(expr, list) and expr:
+        collected = _collect_minmax_values(expr)
+        if collected is not None:
+            cmp_op, values = collected
+            return _build_balanced_minmax('min' if cmp_op == 'lte' else 'max', values)
+        return [collapse_minmax(a) for a in expr]
+    return expr
+
+
+def fold_constants(expr: Any) -> Any:
+    """Fold constant arithmetic: ``(add|sub|mul <int> <int>)`` to a single int.
+
+    The model generator emits many literal additions like ``(add 12 64)``; these
+    bloat the extracted OCaml that ocamlopt must compile.  Fold them when the
+    result fits the operand width (max literal bit length) so no wrapping is
+    lost — the fold is then exact regardless of the surrounding register width.
+    """
+    if isinstance(expr, list) and expr:
+        expr = [fold_constants(a) for a in expr]
+        if len(expr) == 3 and expr[0] in ('add', 'sub', 'mul'):
+            a, b = expr[1], expr[2]
+            if isinstance(a, int) and isinstance(b, int) and a >= 0 and b >= 0:
+                w = max(a.bit_length(), b.bit_length(), 1)
+                r = a + b if expr[0] == 'add' else a - b if expr[0] == 'sub' else a * b
+                if 0 <= r < (1 << w):
+                    return r
+    return expr

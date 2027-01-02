@@ -1267,7 +1267,23 @@ def verify_spec(args: argparse.Namespace) -> int:
                 prop_rtl = mc_dir / "rtl" / f"{design_name}_{prop}.v"
                 prop_rtl.write_text(rtl_str, encoding="utf-8")
                 mc_prover = _configured_mc_prover(config)
-                if mc_prover in ("abc_pdr", "ric3"):
+                if is_reachability:
+                    # Reachability/liveness is a bounded search for a witness,
+                    # so BMC is the natural engine — the configured IC3/PDR
+                    # provers target safety invariants.  Allow a longer timeout
+                    # than safety: the per-unrolling-step SMT solve grows
+                    # super-linearly on large designs (e.g. cn04's unrolled
+                    # 216-register array).
+                    reach_timeout = config.get("verification", {}).get(
+                        "reachability_timeout", 1800)
+                    mc_result = run_model_check(
+                        rtl_path=prop_rtl,
+                        assertions_path=None,
+                        top_module=design_name,
+                        engine="bmc",
+                        timeout=reach_timeout,
+                    )
+                elif mc_prover in ("abc_pdr", "ric3"):
                     mc_result = run_ic3_model_check(
                         rtl_path=prop_rtl,
                         top_module=design_name,

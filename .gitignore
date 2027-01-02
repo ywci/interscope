@@ -54,6 +54,12 @@ tmp/
 temp/
 *.tmp
 
+# SAT-gate cache leak guard (canonical location is build/sat_cache/)
+/*.pickle
+/cert_*.json
+/cti_*.json
+/hou*.json
+
 # Dynamically generated RTL / simulation
 *.vcd
 *.fst
